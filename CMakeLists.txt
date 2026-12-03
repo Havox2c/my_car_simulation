@@ -31,6 +31,8 @@ install(
     scripts/nmpc_node.py
     scripts/race_commander_node.py
     scripts/stop_car.py
+    scripts/plot_evaluation_metrics.py
+    scripts/traffic_car_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 ament_package()

@@ -7,7 +7,7 @@
         <geometry>
           <plane>
             <normal>0 0 1</normal>
-            <size>20 4</size> <!-- Đường thẳng 20m dài x 4m rộng -->
+            <size>80 4</size> <!-- Đường cao tốc 80m dài x 4m rộng tích hợp nhánh nhập làn -->
           </plane>
         </geometry>
         <surface>
@@ -23,7 +23,7 @@
         <geometry>
           <plane>
             <normal>0 0 1</normal>
-            <size>20 4</size>
+            <size>80 4</size>
           </plane>
         </geometry>
         <material>

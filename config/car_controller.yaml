@@ -52,14 +52,14 @@ ackermann_steering_controller:
     linear:
       x:
         has_velocity_limits: true
-        max_velocity: 2.0
+        max_velocity: 2.5
         min_velocity: -1.0
         has_acceleration_limits: true
-        max_acceleration: 1.5
+        max_acceleration: 2.5
         has_deceleration_limits: true
-        max_deceleration: 2.0
+        max_deceleration: 3.0
         has_jerk_limits: true
-        max_jerk: 5.0
+        max_jerk: 10.0
 
     angular:
       z:

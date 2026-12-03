@@ -140,8 +140,7 @@ class RaceCommanderNode(Node):
             else:
                 print(f"  ❓  Lệnh không hợp lệ: '{raw}'")
                 print("       Gõ [ENTER] hoặc START để chạy, gõ STOP hoặc S để dừng xe.")
-
-
+                
 def main(args=None):
     rclpy.init(args=args)
     node = RaceCommanderNode()

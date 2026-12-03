@@ -1,0 +1,157 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="traffic_car">
+  <!-- ================= THÔNG SỐ HÌNH HỌC (TƯƠNG ĐỒNG VỚI XE CHÍNH) ================= -->
+  <xacro:property name="chassis_length" value="0.4"/>
+  <xacro:property name="chassis_width" value="0.2"/>
+  <xacro:property name="chassis_height" value="0.08"/>
+  <xacro:property name="wheel_radius" value="0.06"/>
+  <xacro:property name="wheel_width" value="0.04"/>
+  <xacro:property name="wheelbase" value="0.3"/>
+  <xacro:property name="track" value="0.26"/>
+
+  <!-- Gốc tọa độ xe thô (Traffic Car) -->
+  <link name="traffic_base_link"/>
+
+  <!-- Thân xe thô (Chassis) - Màu đỏ sẫm nổi bật để camera và người quan sát phân biệt -->
+  <link name="traffic_chassis_link">
+    <visual>
+      <geometry>
+        <box size="${chassis_length} ${chassis_width} ${chassis_height}"/>
+      </geometry>
+      <material name="traffic_red">
+        <color rgba="0.85 0.15 0.15 1.0"/>
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <box size="${chassis_length} ${chassis_width} ${chassis_height}"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <mass value="10.0"/>
+      <inertia ixx="0.04" ixy="0.0" ixz="0.0" iyy="0.14" iyz="0.0" izz="0.16"/>
+    </inertial>
+  </link>
+  <joint name="traffic_base_to_chassis" type="fixed">
+    <parent link="traffic_base_link"/>
+    <child link="traffic_chassis_link"/>
+    <origin xyz="0 0 ${chassis_height/2 + 0.05}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- ================= 4 BÁNH XE (MÔ PHỎNG HÌNH ẢNH & VA CHẠM) ================= -->
+  <!-- 1. Bánh sau trái -->
+  <link name="traffic_left_rear_wheel">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+      <material name="black"><color rgba="0.1 0.1 0.1 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+    </collision>
+    <inertial><mass value="0.3"/><inertia ixx="0.00031" ixy="0" ixz="0" iyy="0.00031" iyz="0" izz="0.00054"/></inertial>
+  </link>
+  <joint name="traffic_left_rear_wheel_joint" type="fixed">
+    <parent link="traffic_chassis_link"/>
+    <child link="traffic_left_rear_wheel"/>
+    <origin xyz="-${wheelbase/2} ${track/2} -0.03" rpy="-${pi/2} 0 0"/>
+  </joint>
+
+  <!-- 2. Bánh sau phải -->
+  <link name="traffic_right_rear_wheel">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+      <material name="black"><color rgba="0.1 0.1 0.1 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+    </collision>
+    <inertial><mass value="0.3"/><inertia ixx="0.00031" ixy="0" ixz="0" iyy="0.00031" iyz="0" izz="0.00054"/></inertial>
+  </link>
+  <joint name="traffic_right_rear_wheel_joint" type="fixed">
+    <parent link="traffic_chassis_link"/>
+    <child link="traffic_right_rear_wheel"/>
+    <origin xyz="-${wheelbase/2} -${track/2} -0.03" rpy="-${pi/2} 0 0"/>
+  </joint>
+
+  <!-- 3. Bánh trước trái -->
+  <link name="traffic_left_front_wheel">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+      <material name="black"><color rgba="0.1 0.1 0.1 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+    </collision>
+    <inertial><mass value="0.3"/><inertia ixx="0.00031" ixy="0" ixz="0" iyy="0.00031" iyz="0" izz="0.00054"/></inertial>
+  </link>
+  <joint name="traffic_left_front_wheel_joint" type="fixed">
+    <parent link="traffic_chassis_link"/>
+    <child link="traffic_left_front_wheel"/>
+    <origin xyz="${wheelbase/2} ${track/2} -0.03" rpy="-${pi/2} 0 0"/>
+  </joint>
+
+  <!-- 4. Bánh trước phải -->
+  <link name="traffic_right_front_wheel">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+      <material name="black"><color rgba="0.1 0.1 0.1 1"/></material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><cylinder radius="${wheel_radius}" length="${wheel_width}"/></geometry>
+    </collision>
+    <inertial><mass value="0.3"/><inertia ixx="0.00031" ixy="0" ixz="0" iyy="0.00031" iyz="0" izz="0.00054"/></inertial>
+  </link>
+  <joint name="traffic_right_front_wheel_joint" type="fixed">
+    <parent link="traffic_chassis_link"/>
+    <child link="traffic_right_front_wheel"/>
+    <origin xyz="${wheelbase/2} -${track/2} -0.03" rpy="-${pi/2} 0 0"/>
+  </joint>
+
+  <!-- Màu sắc & Triệt tiêu ma sát phanh cứng trên 4 bánh cố định -->
+  <gazebo reference="traffic_chassis_link">
+    <material>Gazebo/Red</material>
+  </gazebo>
+  <gazebo reference="traffic_left_rear_wheel">
+    <material>Gazebo/Black</material>
+    <mu1>0.0</mu1><mu2>0.0</mu2>
+  </gazebo>
+  <gazebo reference="traffic_right_rear_wheel">
+    <material>Gazebo/Black</material>
+    <mu1>0.0</mu1><mu2>0.0</mu2>
+  </gazebo>
+  <gazebo reference="traffic_left_front_wheel">
+    <material>Gazebo/Black</material>
+    <mu1>0.0</mu1><mu2>0.0</mu2>
+  </gazebo>
+  <gazebo reference="traffic_right_front_wheel">
+    <material>Gazebo/Black</material>
+    <mu1>0.0</mu1><mu2>0.0</mu2>
+  </gazebo>
+
+  <!-- ================= PLUGIN ĐIỀU KHIỂN CHUYỂN ĐỘNG THẲNG TRÊN LÀN CHÍNH ================= -->
+  <gazebo>
+    <plugin name="traffic_car_planar_move" filename="libgazebo_ros_planar_move.so">
+      <ros>
+        <namespace>/traffic_car</namespace>
+        <remapping>cmd_vel:=cmd_vel</remapping>
+        <remapping>odom:=odom</remapping>
+      </ros>
+      <update_rate>50</update_rate>
+      <robot_base_frame>traffic_base_link</robot_base_frame>
+      <odometry_frame>traffic_odom</odometry_frame>
+      <publish_odom>true</publish_odom>
+      <publish_odom_tf>false</publish_odom_tf>
+      <covariance_x>0.0001</covariance_x>
+      <covariance_y>0.0001</covariance_y>
+      <covariance_yaw>0.0001</covariance_yaw>
+    </plugin>
+  </gazebo>
+</robot>

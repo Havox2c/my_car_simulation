@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Node: Autonomous NMPC Controller with Advanced Safe-Stop Mechanism
-Mô tả: Bộ điều khiển bám làn tối ưu phi tuyến NMPC (CasADi) kết hợp Multi-Sensor Fusion
-(Camera + IMU + LiDAR + Odometry) và cơ chế DỪNG AN TOÀN (Safe Stop) tức thời khi vi phạm
-các ràng buộc an toàn (Lệch làn, Mất lái, Vật cản, Mất dấu camera).
+Node: High-Speed Autonomous NMPC Controller (20Hz, 3.20 m/s Highway & Cut-In)
+Mô tả: Bộ điều khiển bám làn tối ưu phi tuyến NMPC tần số cao 20Hz kết hợp hợp nhất
+Thị giác – Quán tính có sàng lọc vùng kỳ vọng và phát hiện sớm xe cắt ngang ở tốc độ cao.
 """
-
+import os
+os.environ['MPLCONFIGDIR'] = '/tmp'
+import csv
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -19,67 +20,55 @@ import cv2
 import casadi as ca
 import numpy as np
 
+
 def euler_from_quaternion(q):
     """Chuyển đổi Quaternion sang góc Yaw (theta) quanh trục Z"""
     siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
     cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
     return np.arctan2(siny_cosp, cosy_cosp)
 
+
 class AutonomousNMPCNode(Node):
     def __init__(self):
         super().__init__('autonomous_nmpc_node')
-
         qos_sensor = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
             depth=10
         )
-
         self.bridge = CvBridge()
 
         # ==================== 1. CẢM BIẾN ĐẦU VÀO ====================
-        # 1.1 Camera nhận diện làn đường thực tế
         self.camera_sub = self.create_subscription(
             Image,
             '/camera/image_raw',
             self.camera_callback,
             qos_sensor
         )
-
-        # 1.2 IMU: Góc hướng thật và tốc độ góc quán tính
         self.imu_sub = self.create_subscription(
             Imu,
             '/imu/data',
             self.imu_callback,
             qos_sensor
         )
-
-        # 1.3 LiDAR: Quét chướng ngại vật phía trước
         self.scan_sub = self.create_subscription(
             LaserScan,
             '/scan',
             self.scan_callback,
             qos_sensor
         )
-
-        # 1.4 Odometry từ Ackermann Controller
         self.odom_sub = self.create_subscription(
             Odometry,
             '/ackermann_steering_controller/odometry',
             self.odom_callback,
             qos_sensor
         )
-
-        # 1.5 Mode kịch bản tốc độ từ xa
         self.mode_sub = self.create_subscription(
             Float32,
             '/target_speed_mode',
             self.mode_callback,
             10
         )
-
-        # 1.6 Lệnh khởi chạy từ Race Commander (terminal)
-        # Xe sẽ ĐỨNG YÊN cho đến khi nhận được /race_start = True
         self.race_start_sub = self.create_subscription(
             Bool,
             '/race_start',
@@ -99,155 +88,197 @@ class AutonomousNMPCNode(Node):
             10
         )
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
-
-        # Topic phát trạng thái an toàn hệ thống
         self.safety_pub = self.create_publisher(String, '/safety_status', 10)
-
-        # Visualizations
         self.trajectory_pub = self.create_publisher(Marker, '/nmpc_trajectory_line', 10)
         self.debug_img_pub = self.create_publisher(Image, '/camera/lane_debug', 10)
 
-        # ==================== 3. CÁC THÔNG SỐ VẬT LÝ & RÀNG BUỘC AN TOÀN ====================
-        self.L = 0.3          # Wheelbase (m)
-        self.N = 15           # Prediction Horizon
-        self.dt = 0.1         # Chu kỳ điều khiển (s) - 10Hz
-        
-        self.v_ref = 1.5      # Vận tốc mục tiêu (m/s)
+        # ==================== 3. THÔNG SỐ HÌNH HỌC & CẤU HÌNH TỐC ĐỘ CAO ====================
+        self.LANE_RIGHT_Y = -0.25
+        self.LANE_LEFT_Y = 0.25
+        self.LANE_ACCEL_Y = -0.75
+        self.LANE_RAMP_START_Y = -1.35
+        self.ROAD_LIMIT_Y = 0.38
+
+        # Tọa độ xuất phát thực tế tại đầu nhánh nhập làn
+        self.x_init = 20.0
+        self.y_init = -1.35
+        self.world_x = self.x_init
+        self.world_y = self.y_init
+        self.y_inertial = self.y_init
+        self.cam_bias = 0.0
+        self.last_odom_time = None
+
+        self.L = 0.3                  # Wheelbase (m)
+        self.N = 20                   # Prediction Horizon (20 bước x 0.05s = 1.0s)
+        self.dt = 0.05                # Tần số vòng lặp 20Hz cho độ trễ thấp ở tốc độ cao
+
+        self.v_ref = 3.20             # Vận tốc hành trình cao tốc 3.20 m/s (~115 km/h quy đổi tỷ lệ 1:10)
         self.emergency_brake = False
 
-        # --- CẤU HÌNH RÀNG BUỘC AN TOÀN (SAFETY CONSTRAINTS) ---
-        # Làn đường rộng ~0.50m => Nửa bề rộng làn là 0.25m. Xe rộng 0.26m.
-        # Nếu lệch quá 0.20m, bánh xe bắt đầu đè vạch biên/tim đường => Vi phạm an toàn!
-        self.max_allowed_lane_deviation = 0.20    # Ngưỡng lệch làn tối đa khi bám làn (m)
-        self.max_allowed_heading_deviation = 0.50 # Ngưỡng góc lệch tối đa (~28.6 độ)
-        self.safe_obstacle_dist = 0.90            # Ngưỡng an toàn vật cản LiDAR (m)
-        self.max_lane_lost_frames = 8             # Số frame mất dấu làn tối đa trước khi safe stop (0.8s)
+        self.current_y_road = self.y_init
+        self.target_y_road = self.y_init
 
-        # Trạng thái Safe Stop & FSM Vượt Chướng Ngại Vật
-        # Các trạng thái: "NORMAL", "SAFE_STOP_WAITING", "OVERTAKING", "RETURNING"
-        self.fsm_state = "NORMAL"
+        # Bộ lọc làm mượt góc lái và gia tốc
+        self.smoothed_delta = 0.0
+        self.max_delta_slew = 0.06    # Giới hạn tốc độ xoay vô lăng mỗi bước 50ms
+        self.current_cmd_v = 0.0
+        self.max_accel_step = 0.11    # Gia tốc dọc ~2.2 m/s^2
+
+        # Trạng thái FSM
+        self.fsm_state = "RAMP_STRAIGHT"
+        self.cut_in_active = False
         self.safe_stop_active = False
-        self.safe_stop_reason = ""
         self.safe_stop_start_time = None
-        self.safe_stop_duration = 5.0             # Thời gian dừng chờ an toàn (5s)
-        self.target_lateral_offset = 0.0          # Offset mục tiêu: 0.0 (làn phải), +0.52m (làn trái)
-        self.overtake_start_x = 0.0               # Vị trí x khi bắt đầu chuyển làn vượt
-        self.lane_lost_counter = 0
+        self.safe_stop_duration = 3.0
 
-        # Trạng thái cảm biến 360 LiDAR
+        # LiDAR 360 độ + Ước lượng vận tốc ngang vật cản
         self.front_dist = 999.0
         self.left_dist = 999.0
         self.right_dist = 999.0
         self.rear_dist = 999.0
-        self.surrounding_safety_details = "Chưa có dữ liệu"
-
-        # Tọa độ và vận tốc từ Odometry
-        self.pos_x = 0.0
-        self.pos_y = 0.0
-        self.current_v = 0.0          # Vận tốc dọc (m/s)
-        self.imu_yaw = 0.0            # Góc xoay IMU quanh trục Z (rad)
-        self.imu_yaw_rate = 0.0       # Tốc độ góc IMU (rad/s)
-        self.min_obstacle_dist = 999.0# Khoảng cách LiDAR gần nhất phía trước (m)
         self.obs_x = 20.0
         self.obs_y = 0.0
+        self.prev_obs_y = None
+        self.obs_vy = 0.0
+        self.last_scan_time = None
+        self.surrounding_safety_details = "Chưa có dữ liệu"
 
-        # Trạng thái nhận diện làn đường & Lookahead Preview
-        self.camera_received = False
+        self.pos_x = 0.0
+        self.pos_y = 0.0
+        self.current_v = 0.0
+        self.imu_yaw = 0.0
+        self.imu_yaw_rate = 0.0
+
+        self.last_valid_u_yellow = 242.0
+        self.yellow_seen_counter = 0
         self.lane_detected = False
-        self.lateral_error = 0.0      # Sai số lệch ngang làn đường e_y (m)
-        self.heading_error = 0.0      # Sai số góc lệch làn đường e_theta (rad)
-        self.lookahead_heading = 0.0  # Góc hướng đường phía xa dự báo trước
-        self.lane_half_width_px = 75  # Nửa độ rộng làn bên phải trên ảnh (pixel)
+        self.camera_received = False
+        self.lateral_error = 0.0
+        self.heading_error = 0.0
 
-        # Điều khiển tích lũy
-        self.odom_received = False
-        self.current_cmd_v = 0.0
+        self.latest_trajectory = []
+        self.latest_cam_frame = None
 
-        # === CỜ KHỞI CHẠY TỪ TERMINAL (Race Commander) ===
-        # Xe sẽ đứng yên hoàn toàn cho đến khi race_started = True
         self.race_started = False
+        self.start_time = None
+        self.eval_csv_path = '/home/havoc/ros2_ws/src/my_car_simulation/evaluation_charts/evaluation_data.csv'
+        self.init_evaluation_log()
 
-        # Khởi tạo bộ giải NMPC
         self.init_nmpc_solver()
 
-        # Timer 10Hz
+        # Timer 20Hz
         self.timer = self.create_timer(self.dt, self.control_loop)
-        self.get_logger().info("=> Autonomous NMPC Node với Cơ chế Safe Stop đã sẵn sàng hoạt động!")
-        self.get_logger().info("⏳ Đang CHỜ lệnh khởi chạy từ Race Commander...")
-        self.get_logger().info("   Mở terminal mới và chạy: ros2 run my_car_simulation race_commander_node.py")
+        self.get_logger().info("=> High-Speed NMPC Node [20Hz | 3.20 m/s Highway & Cut-In] đã sẵn sàng!")
+
+    def init_evaluation_log(self):
+        os.makedirs(os.path.dirname(self.eval_csv_path), exist_ok=True)
+        headers = [
+            'timestamp', 'pos_x', 'pos_y', 'target_y', 'lateral_error',
+            'heading', 'yaw_rate', 'steering_angle', 'linear_velocity',
+            'lateral_accel', 'obstacle_dist', 'fsm_state'
+        ]
+        with open(self.eval_csv_path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow(headers)
+
+    def log_evaluation_data(self):
+        if not self.race_started or self.start_time is None:
+            return
+        now_sec = (self.get_clock().now() - self.start_time).nanoseconds * 1e-9
+        lat_accel = float(self.current_v * self.imu_yaw_rate)
+        steer_deg = float(np.degrees(self.smoothed_delta))
+        row = [
+            f"{now_sec:.2f}",
+            f"{self.world_x:.3f}",
+            f"{self.current_y_road:.3f}",
+            f"{self.target_y_road:.3f}",
+            f"{self.lateral_error:.3f}",
+            f"{self.imu_yaw:.3f}",
+            f"{self.imu_yaw_rate:.3f}",
+            f"{steer_deg:.2f}",
+            f"{self.current_v:.3f}",
+            f"{lat_accel:.3f}",
+            f"{self.front_dist:.2f}",
+            self.fsm_state
+        ]
+        try:
+            with open(self.eval_csv_path, 'a', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(row)
+        except Exception:
+            pass
 
     # ==================== CALLBACK CẢM BIẾN ====================
     def imu_callback(self, msg: Imu):
-        """Xử lý tín hiệu quán tính IMU: góc Yaw và Yaw Rate chính xác"""
         self.imu_yaw = euler_from_quaternion(msg.orientation)
         self.imu_yaw_rate = msg.angular_velocity.z
 
     def odom_callback(self, msg: Odometry):
-        """Đọc vận tốc và vị trí thực tế từ controller"""
         self.current_v = msg.twist.twist.linear.x
         self.pos_x = msg.pose.pose.position.x
         self.pos_y = msg.pose.pose.position.y
-        self.odom_received = True
+
+        now_sec = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.last_odom_time is not None:
+            dt_odom = now_sec - self.last_odom_time
+            if 0.0 < dt_odom < 0.2:
+                dx = self.current_v * float(np.cos(self.imu_yaw)) * dt_odom
+                dy = self.current_v * float(np.sin(self.imu_yaw)) * dt_odom
+                self.world_x += dx
+                self.y_inertial += dy
+                self.current_y_road = float(self.y_inertial + self.cam_bias)
+                self.world_y = self.current_y_road
+        self.last_odom_time = now_sec
 
     def scan_callback(self, msg: LaserScan):
-        """
-        Xử lý LiDAR 360 độ: Quét 4 vùng xung quanh xe
-        - FRONT (Phía trước: [-45°, +45°]): Phát hiện vật cản cần Safe Stop / Né
-        - LEFT  (Bên trái   : [+45°, +135°]): Kiểm tra làn trái đủ an toàn để vượt
-        - RIGHT (Bên phải  : [-135°, -45°]): Kiểm tra làn phải khi về làn
-        - REAR  (Phía sau   : [<-135° hoặc >+135°]): Kiểm tra phía sau thông thoáng
-        """
         try:
             ranges = np.array(msg.ranges)
             total_beams = len(ranges)
             if total_beams == 0:
                 return
-
             angles = msg.angle_min + np.arange(total_beams) * msg.angle_increment
             valid_mask = (~np.isinf(ranges)) & (~np.isnan(ranges)) & (ranges >= msg.range_min) & (ranges <= msg.range_max)
 
-            # 1. FRONT: [-45°, +45°] ~ [-0.785, +0.785] rad
-            front_mask = valid_mask & (np.abs(angles) <= 0.785)
+            now_sec = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+            front_mask = valid_mask & (np.abs(angles) <= 0.65)
             if np.any(front_mask):
                 front_indices = np.where(front_mask)[0]
                 min_i = front_indices[np.argmin(ranges[front_indices])]
                 self.front_dist = float(ranges[min_i])
                 ang = angles[min_i]
-                self.obs_x = self.front_dist * np.cos(ang)
-                self.obs_y = self.front_dist * np.sin(ang)
-                self.min_obstacle_dist = self.front_dist
+                self.obs_x = float(self.front_dist * np.cos(ang))
+                new_obs_y = float(self.front_dist * np.sin(ang))
+
+                if self.prev_obs_y is not None and self.last_scan_time is not None:
+                    dt_s = now_sec - self.last_scan_time
+                    if 0.02 < dt_s < 0.35 and abs(new_obs_y - self.prev_obs_y) < 0.45:
+                        raw_vy = (new_obs_y - self.prev_obs_y) / dt_s
+                        self.obs_vy = float(0.6 * self.obs_vy + 0.4 * raw_vy)
+                self.prev_obs_y = new_obs_y
+                self.obs_y = new_obs_y
             else:
                 self.front_dist = 999.0
-                self.min_obstacle_dist = 999.0
                 self.obs_x = 20.0
                 self.obs_y = 0.0
+                self.prev_obs_y = None
+                self.obs_vy = 0.0
+            self.last_scan_time = now_sec
 
-            # 2. LEFT: [+45°, +135°] ~ [0.785, 2.356] rad
-            left_mask = valid_mask & (angles > 0.785) & (angles < 2.356)
+            left_mask = valid_mask & (angles > 0.65) & (angles < 2.18)
             self.left_dist = float(np.min(ranges[left_mask])) if np.any(left_mask) else 999.0
 
-            # 3. RIGHT: [-135°, -45°] ~ [-2.356, -0.785] rad
-            right_mask = valid_mask & (angles > -2.356) & (angles < -0.785)
+            right_mask = valid_mask & (angles > -2.18) & (angles < -0.65)
             self.right_dist = float(np.min(ranges[right_mask])) if np.any(right_mask) else 999.0
 
-            # 4. REAR: [<-135° hoặc >+135°] ~ |angles| >= 2.356 rad
-            rear_mask = valid_mask & (np.abs(angles) >= 2.356)
+            rear_mask = valid_mask & (np.abs(angles) >= 2.18)
             self.rear_dist = float(np.min(ranges[rear_mask])) if np.any(rear_mask) else 999.0
-
         except Exception as e:
-            self.get_logger().warn(f"Lỗi xử lý LiDAR 360: {e}")
+            self.get_logger().warn(f"Lỗi xử lý LiDAR: {e}")
 
     def check_surrounding_safety(self):
-        """
-        Kiểm tra toàn diện điều kiện an toàn phía sau và 2 bên xe:
-        - Phía sau : self.rear_dist >= 0.50m (Không có xe bám đuôi quá sát)
-        - Làn trái : self.left_dist >= 0.45m (Làn vượt thông thoáng, đủ điều kiện chuyển làn)
-        - Phía phải: self.right_dist >= 0.20m (Khoảng cách an toàn biên đường bên phải)
-        """
-        rear_safe = self.rear_dist >= 0.50
-        left_safe = self.left_dist >= 0.45
+        rear_safe = self.rear_dist >= 0.45
+        left_safe = self.left_dist >= 0.35
         right_safe = self.right_dist >= 0.20
-
         is_safe = rear_safe and left_safe and right_safe
         details = (
             f"Sau: {self.rear_dist:.2f}m ({'OK' if rear_safe else 'GẦN'}) | "
@@ -257,207 +288,356 @@ class AutonomousNMPCNode(Node):
         self.surrounding_safety_details = details
         return is_safe, details
 
-    def camera_callback(self, msg: Image):
-        """
-        Nhận diện làn đường với Camera góc cao (Elevated Camera & Road Lookahead):
-        - Tầm nhìn xa mở rộng nhờ nâng góc camera: nhận diện cả vùng GẦN (near lookahead)
-          để tính sai số lệch làn ey và vùng XA (far lookahead) để dự báo độ cong góc hướng
-        - Bên TRÁI: Vạch vàng tim đường (y=0.0m)
-        - Bên PHẢI: Vạch trắng biên đường (y=-0.50m)
-        """
-        try:
-            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-            h, w, _ = cv_image.shape
-
-            # 1. Trích xuất ROI mở rộng: Từ 32% đến 95% chiều cao ảnh (tầm nhìn xa tới 15-20m)
-            roi_y_start = int(h * 0.32)
-            roi_y_end = int(h * 0.95)
-            roi = cv_image[roi_y_start:roi_y_end, :]
-            roi_h = roi.shape[0]
-
-            # Chuyển sang không gian màu HSV
-            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-
-            # 2. Mặt nạ lọc màu: Vàng (tim đường) và Trắng (biên đường)
-            yellow_mask = cv2.inRange(hsv, np.array([12, 60, 80]), np.array([42, 255, 255]))
-            white_mask = cv2.inRange(hsv, np.array([0, 0, 140]), np.array([180, 75, 255]))
-
-            car_center_x = w / 2.0  # Trục giữa của xe (320px)
-
-            # 3. Phân đoạn 2 dải quan sát: VÙNG GẦN (Near) & VÙNG XA (Far Lookahead)
-            # Vùng Gần (55% - 95% ROI): Tính sai số lệch ngang tức thời e_y
-            near_y1, near_y2 = int(roi_h * 0.55), int(roi_h * 0.95)
-            near_yellow = yellow_mask[near_y1:near_y2, :int(w * 0.65)]
-            near_white = white_mask[near_y1:near_y2, int(w * 0.35):]
-
-            # Vùng Xa (10% - 45% ROI): Dự báo trước hướng đường (Lookahead)
-            far_y1, far_y2 = int(roi_h * 0.10), int(roi_h * 0.45)
-            far_yellow = yellow_mask[far_y1:far_y2, :int(w * 0.65)]
-            far_white = white_mask[far_y1:far_y2, int(w * 0.35):]
-
-            # --- Xử lý vùng Gần ---
-            y_pts_near = cv2.findNonZero(near_yellow)
-            w_pts_near = cv2.findNonZero(near_white)
-            x_y_near = float(np.mean(y_pts_near[:, :, 0])) if (y_pts_near is not None and len(y_pts_near) > 25) else None
-            x_w_near = float(np.mean(w_pts_near[:, :, 0])) + int(w * 0.35) if (w_pts_near is not None and len(w_pts_near) > 25) else None
-
-            if x_y_near is not None and x_w_near is not None:
-                near_lane_center = (x_y_near + x_w_near) / 2.0
-                detected_half_w = (x_w_near - x_y_near) / 2.0
-                if 40 < detected_half_w < 160:
-                    self.lane_half_width_px = int(detected_half_w)
-                self.lane_detected = True
-                self.lane_lost_counter = 0
-            elif x_y_near is not None:
-                near_lane_center = x_y_near + self.lane_half_width_px
-                self.lane_detected = True
-                self.lane_lost_counter = 0
-            elif x_w_near is not None:
-                near_lane_center = x_w_near - self.lane_half_width_px
-                self.lane_detected = True
-                self.lane_lost_counter = 0
-            else:
-                near_lane_center = car_center_x
-                self.lane_detected = False
-                if self.race_started and self.fsm_state == "NORMAL":
-                    self.lane_lost_counter += 1
-
-            # --- Xử lý vùng Xa (Lookahead) ---
-            y_pts_far = cv2.findNonZero(far_yellow)
-            w_pts_far = cv2.findNonZero(far_white)
-            x_y_far = float(np.mean(y_pts_far[:, :, 0])) if (y_pts_far is not None and len(y_pts_far) > 20) else None
-            x_w_far = float(np.mean(w_pts_far[:, :, 0])) + int(w * 0.35) if (w_pts_far is not None and len(w_pts_far) > 20) else None
-
-            far_half_w = self.lane_half_width_px * 0.75  # Do phối cảnh xa, làn hẹp hơn
-            if x_y_far is not None and x_w_far is not None:
-                far_lane_center = (x_y_far + x_w_far) / 2.0
-            elif x_y_far is not None:
-                far_lane_center = x_y_far + far_half_w
-            elif x_w_far is not None:
-                far_lane_center = x_w_far - far_half_w
-            else:
-                far_lane_center = near_lane_center
-
-            # 4. Tính sai số lệch ngang e_y
-            pixel_offset = near_lane_center - car_center_x
-            meters_per_pixel = 0.25 / max(float(self.lane_half_width_px), 50.0)
-            measured_ey = float(pixel_offset * meters_per_pixel)
-
-            if self.lane_detected:
-                self.lateral_error = 0.75 * measured_ey + 0.25 * self.lateral_error
-
-            # 5. Tính góc hướng dự báo trước từ Camera (Lookahead Heading Preview)
-            delta_x_lookahead = (far_lane_center - near_lane_center) * meters_per_pixel
-            lookahead_dist_m = 2.6
-            self.lookahead_heading = float(np.arctan2(delta_x_lookahead, lookahead_dist_m))
-
-            # Kết hợp góc IMU và góc dự báo camera để NMPC bám cua trước
-            self.heading_error = float(self.imu_yaw - 0.20 * self.lookahead_heading)
-            self.camera_received = True
-
-            # 6. Vẽ ảnh Debug Camera trực quan
-            debug_img = roi.copy()
-            y_mid_near = int((near_y1 + near_y2) / 2)
-            y_mid_far = int((far_y1 + far_y2) / 2)
-
-            # Vẽ tâm xe (xanh dương)
-            cv2.line(debug_img, (int(car_center_x), 0), (int(car_center_x), roi_h), (255, 0, 0), 2)
-            # Vẽ tia dự báo tâm làn từ vùng gần ra vùng xa (đường vàng nét đứt)
-            cv2.line(debug_img, (int(near_lane_center), y_mid_near), (int(far_lane_center), y_mid_far), (0, 255, 255), 2)
-            # Vẽ tâm làn gần (xanh lá) và tâm làn xa (cyan)
-            cv2.circle(debug_img, (int(near_lane_center), y_mid_near), 7, (0, 255, 0), -1)
-            cv2.circle(debug_img, (int(far_lane_center), y_mid_far), 5, (255, 255, 0), -1)
-
-            # Vị trí các vạch kẻ đường
-            if x_y_near is not None:
-                cv2.circle(debug_img, (int(x_y_near), y_mid_near), 6, (0, 255, 255), -1)
-            if x_w_near is not None:
-                cv2.circle(debug_img, (int(x_w_near), y_mid_near), 6, (255, 255, 255), -1)
-
-            # Băng thông tin LiDAR 360 độ trên cùng
-            header_text = f"LiDAR: F:{self.front_dist:.1f}m | L:{self.left_dist:.1f}m | R:{self.right_dist:.1f}m | B:{self.rear_dist:.1f}m"
-            cv2.putText(debug_img, header_text, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
-
-            # Cảnh báo theo từng trạng thái máy FSM
-            if not self.race_started:
-                self.lane_lost_counter = 0
-                cv2.rectangle(debug_img, (0, 0), (debug_img.shape[1], debug_img.shape[0]), (0, 165, 255), 4)
-                cv2.putText(debug_img, "WAITING FOR START (race_commander_node)", (15, int(roi_h * 0.88)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 200, 255), 2)
-            elif self.fsm_state == "SAFE_STOP_WAITING":
-                elapsed = (self.get_clock().now() - self.safe_stop_start_time).nanoseconds * 1e-9 if self.safe_stop_start_time else 0.0
-                cv2.rectangle(debug_img, (0, 0), (debug_img.shape[1], debug_img.shape[0]), (0, 140, 255), 5)
-                cv2.putText(debug_img, f"SAFE STOP: Cho 5s danh gia an toan [{elapsed:.1f}/5.0s]", (15, int(roi_h * 0.80)), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 165, 255), 2)
-                cv2.putText(debug_img, f"360 Check: {self.surrounding_safety_details}", (15, int(roi_h * 0.90)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255), 1)
-            elif self.fsm_state == "OVERTAKING":
-                cv2.rectangle(debug_img, (0, 0), (debug_img.shape[1], debug_img.shape[0]), (0, 255, 255), 4)
-                cv2.putText(debug_img, "OVERTAKING: Chuyen sang lan trai vuot vat can", (15, int(roi_h * 0.88)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 255), 2)
-            elif self.fsm_state == "RETURNING":
-                cv2.rectangle(debug_img, (0, 0), (debug_img.shape[1], debug_img.shape[0]), (255, 100, 255), 4)
-                cv2.putText(debug_img, "RETURNING: Da vuot xong. Dang tro ve lan phai", (15, int(roi_h * 0.88)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 100, 255), 2)
-            elif self.safe_stop_active:
-                cv2.rectangle(debug_img, (0, 0), (debug_img.shape[1], debug_img.shape[0]), (0, 0, 255), 6)
-                cv2.putText(debug_img, f"SAFE STOP: {self.safe_stop_reason}", (15, int(roi_h * 0.88)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
-            else:
-                status_color = (0, 255, 0) if self.lane_detected else (0, 165, 255)
-                cv2.putText(
-                    debug_img,
-                    f"e_lat: {self.lateral_error:+.2f}m | Yaw: {np.degrees(self.imu_yaw):+.1f}deg | {'OK' if self.lane_detected else 'LOST'}",
-                    (10, 42),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.50,
-                    status_color,
-                    2
-                )
-
-            debug_msg = self.bridge.cv2_to_imgmsg(debug_img, encoding="bgr8")
-            self.debug_img_pub.publish(debug_msg)
-
-        except Exception as e:
-            self.get_logger().warn(f"Lỗi xử lý ảnh Camera: {e}")
-
     def mode_callback(self, msg: Float32):
         target = msg.data
         if target < 0:
             self.emergency_brake = True
             self.v_ref = 0.0
-            self.get_logger().warn("KÍCH HOẠT PHANH KHẨN CẤP TỪ LỆNH USER!")
         else:
             self.emergency_brake = False
             self.v_ref = target
-            self.get_logger().info(f"Cập nhật tốc độ mục tiêu: {self.v_ref * 3.6:.1f} km/h")
 
     def race_start_callback(self, msg: Bool):
-        """Nhận tín hiệu bắt đầu / dừng từ Race Commander (terminal)"""
         self.race_started = msg.data
         if self.race_started:
+            self.start_time = self.get_clock().now()
             self.safe_stop_active = False
             self.emergency_brake = False
-            self.lane_lost_counter = 0
-            self.fsm_state = "NORMAL"
-            self.target_lateral_offset = 0.0
-            self.current_cmd_v = 0.55
-            self.get_logger().info("🏁 [RACE START] ĐÃ NHẬN LỆNH KHỞI HÀNH! Xe bắt đầu tự bám làn NMPC!")
+            self.cut_in_active = False
+            self.current_cmd_v = 0.60
+            self.smoothed_delta = 0.0
+            self.fsm_state = "RAMP_STRAIGHT"
+            self.world_x = self.x_init
+            self.world_y = self.y_init
+            self.y_inertial = self.y_init
+            self.cam_bias = 0.0
+            self.target_y_road = self.y_init
+            self.current_y_road = self.y_init
+            self.get_logger().info("🏁 [RACE START - HIGH SPEED] Xe xuất phát hướng tới vận tốc hành trình 3.20 m/s!")
         else:
-            self.get_logger().warn("🛑 [TERMINAL STOP] ĐÃ NHẬN LỆNH DỪNG TỪ TERMINAL! Dừng xe khẩn cấp.")
-            self.race_started = False
-            self.fsm_state = "NORMAL"
-            self.target_lateral_offset = 0.0
+            self.fsm_state = "SAFE_STOP"
             self.current_cmd_v = 0.0
+            self.smoothed_delta = 0.0
             self._publish_cmd(0.0, 0.0)
             safety_msg = String()
-            safety_msg.data = "TERMINAL_STOP: Xe đã dừng an toàn theo lệnh từ terminal"
+            safety_msg.data = "TERMINAL_STOP: Dừng xe theo lệnh"
             self.safety_pub.publish(safety_msg)
 
-    # ==================== BỘ GIẢI NMPC ====================
+    def get_road_reference(self, wx_query: float):
+        dx = 0.05
+
+        def _y_center(x_val: float) -> float:
+            if x_val < 20.0:
+                return self.LANE_RAMP_START_Y
+            elif x_val < 32.0:
+                t_r = (32.0 - x_val) / 12.0
+                return -0.75 - 0.60 * (0.5 - 0.5 * float(np.cos(t_r * np.pi)))
+            elif x_val < 42.0:
+                return self.LANE_ACCEL_Y
+            elif x_val < 56.0:
+                t_m = (x_val - 42.0) / 14.0
+                t_s = t_m * t_m * (3.0 - 2.0 * t_m)
+                return self.LANE_ACCEL_Y + (self.LANE_RIGHT_Y - self.LANE_ACCEL_Y) * t_s
+            else:
+                return self.LANE_RIGHT_Y
+
+        y_ref = _y_center(wx_query)
+        dy_dx = (_y_center(wx_query + dx) - _y_center(wx_query - dx)) / (2.0 * dx)
+        theta_ref = float(np.arctan(dy_dx))
+        return float(y_ref), theta_ref
+
+    # ==================== NHẬN DIỆN LÀN ĐƯỜNG & SÀNG LỌC VÙNG KỲ VỌNG ====================
+    def camera_callback(self, msg: Image):
+        try:
+            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            self.latest_cam_frame = cv_image
+            h, w, _ = cv_image.shape
+            roi_y_start = int(h * 0.35)
+            roi_y_end = int(h * 0.90)
+            roi = cv_image[roi_y_start:roi_y_end, :]
+            roi_h = roi.shape[0]
+            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            car_center_x = w / 2.0
+
+            yellow_mask = cv2.inRange(hsv, np.array([12, 60, 75]), np.array([42, 255, 255]))
+            y_pts = cv2.findNonZero(yellow_mask)
+            u_yellow = None
+            y_cam_raw = None
+
+            if y_pts is not None and len(y_pts) > 25:
+                ys = y_pts[:, :, 1].flatten()
+                xs = y_pts[:, :, 0].flatten()
+                valid_idx = (ys >= int(roi_h * 0.25)) & (ys <= int(roi_h * 0.88))
+                if np.any(valid_idx):
+                    u_yellow = float(np.median(xs[valid_idx]))
+                else:
+                    u_yellow = float(np.median(xs))
+                self.last_valid_u_yellow = u_yellow
+                self.yellow_seen_counter = 0
+                self.lane_detected = True
+
+                vs_full = ys + roi_y_start
+                us_full = xs
+                band = (
+                    (vs_full >= int(h * 0.54)) &
+                    (vs_full <= int(h * 0.86)) &
+                    (us_full >= 20) &
+                    (us_full <= w - 20)
+                )
+                if np.sum(band) >= 20:
+                    f_cam = 443.6
+                    cam_h = 0.27
+                    cam_pitch = 0.10
+                    ray_pitch = cam_pitch + np.arctan((vs_full[band] - (h / 2.0)) / f_cam)
+                    valid_ray = ray_pitch > 0.04
+                    if np.sum(valid_ray) >= 15:
+                        x_gnd = cam_h / np.tan(ray_pitch[valid_ray])
+                        in_range = (x_gnd >= 0.75) & (x_gnd <= 3.6)
+                        if np.sum(in_range) >= 15:
+                            u_sub = us_full[band][valid_ray][in_range]
+                            x_sub = x_gnd[in_range]
+                            y_gnd = -((u_sub - car_center_x) / f_cam) * np.sqrt(x_sub**2 + cam_h**2)
+                            y_samples = -(x_sub * np.sin(self.imu_yaw) + y_gnd * np.cos(self.imu_yaw))
+
+                            gated = y_samples[np.abs(y_samples - self.y_inertial) < 0.18]
+                            if len(gated) >= 15:
+                                y_cam_raw = float(np.median(gated))
+            else:
+                self.yellow_seen_counter += 1
+                if self.yellow_seen_counter < 12:
+                    u_yellow = self.last_valid_u_yellow
+                    self.lane_detected = True
+                else:
+                    self.lane_detected = False
+
+            if self.world_x >= 46.0 and y_cam_raw is not None:
+                target_bias = float(np.clip(y_cam_raw - self.y_inertial, -0.12, 0.12))
+                self.cam_bias = float(0.85 * self.cam_bias + 0.15 * target_bias)
+
+            self.current_y_road = float(self.y_inertial + self.cam_bias)
+            self.world_y = self.current_y_road
+            self.lateral_error = float(self.current_y_road - self.target_y_road)
+            self.heading_error = float(self.imu_yaw)
+            self.camera_received = True
+
+            hud_image = self.render_hud_dashboard(cv_image, u_yellow)
+            debug_msg = self.bridge.cv2_to_imgmsg(hud_image, encoding="bgr8")
+            self.debug_img_pub.publish(debug_msg)
+        except Exception as e:
+            self.get_logger().warn(f"Lỗi xử lý ảnh Camera: {e}")
+
+    def render_hud_dashboard(self, cam_raw, u_yellow):
+        canvas_w, canvas_h = 960, 540
+        canvas = np.full((canvas_h, canvas_w, 3), 20, dtype=np.uint8)
+
+        # 1. Header Bar
+        cv2.rectangle(canvas, (0, 0), (canvas_w, 36), (16, 16, 18), -1)
+        cv2.line(canvas, (0, 36), (canvas_w, 36), (55, 55, 60), 1)
+        title_text = "BANG THONG SO XE TU HANH GAZEBO  |  CAO TOC 3.20 M/S & XE CAT NGANG"
+        cv2.putText(canvas, title_text, (15, 24), cv2.FONT_HERSHEY_DUPLEX, 0.50, (240, 240, 240), 1, cv2.LINE_AA)
+        ros_box_x = canvas_w - 90
+        cv2.rectangle(canvas, (ros_box_x, 8), (canvas_w - 15, 28), (35, 75, 45), -1)
+        cv2.putText(canvas, "20 Hz", (ros_box_x + 12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (80, 230, 100), 1, cv2.LINE_AA)
+
+        # 2. Khung Camera Trực Tiếp Gazebo (Trái)
+        cam_x1, cam_y1 = 12, 44
+        cam_w, cam_h = 624, 482
+        cam_x2, cam_y2 = cam_x1 + cam_w, cam_y1 + cam_h
+        cv2.rectangle(canvas, (cam_x1 - 2, cam_y1 - 2), (cam_x2 + 2, cam_y2 + 2), (0, 140, 255), 2)
+        cam_view = cv2.resize(cam_raw, (cam_w, cam_h))
+
+        # Vẽ dải thảm quỹ đạo màu xanh dương Tesla (mở rộng tầm nhìn tới 5.5m)
+        if len(self.latest_trajectory) > 2:
+            z_height = 0.23
+            pitch = 0.10
+            f_cam = 440.0
+
+            def project_pt(x, y):
+                x_cam = -y
+                z_cam = x
+                y_cam = z_height
+                y_prime = y_cam * np.cos(pitch) + z_cam * np.sin(pitch)
+                z_prime = -y_cam * np.sin(pitch) + z_cam * np.cos(pitch)
+                if z_prime <= 0.20:
+                    return None
+                u = int((cam_w / 2.0) + f_cam * (x_cam / z_prime))
+                v = int((cam_h / 2.0) + f_cam * (y_prime / z_prime))
+                if 0 <= u < cam_w and 0 <= v < cam_h:
+                    return (u, v)
+                return None
+
+            w_half = 0.13
+            dense_traj = list(self.latest_trajectory)
+            if len(dense_traj) >= 2:
+                last_p = dense_traj[-1]
+                prev_p = dense_traj[-2]
+                dx_step = last_p[0] - prev_p[0]
+                dy_step = last_p[1] - prev_p[1]
+                for extra_i in range(1, 12):
+                    dense_traj.append((last_p[0] + extra_i * dx_step, last_p[1] + extra_i * dy_step))
+
+            left_pts = []
+            right_pts = []
+            center_pts = []
+            for (px, py) in dense_traj:
+                if px < 0.55 or px > 5.5:
+                    continue
+                p_c = project_pt(px, py)
+                p_l = project_pt(px, py + w_half)
+                p_r = project_pt(px, py - w_half)
+                if p_c and p_l and p_r:
+                    center_pts.append(p_c)
+                    left_pts.append(p_l)
+                    right_pts.append(p_r)
+
+            if len(left_pts) >= 2 and len(right_pts) >= 2:
+                poly_pts = np.array(left_pts + right_pts[::-1], dtype=np.int32)
+                overlay = cam_view.copy()
+                ribbon_color = (20, 140, 255) if self.cut_in_active else (255, 175, 20)
+                cv2.fillPoly(overlay, [poly_pts], ribbon_color)
+                cv2.addWeighted(overlay, 0.45, cam_view, 0.55, 0, cam_view)
+                cv2.polylines(cam_view, [np.array(left_pts, dtype=np.int32)], False, (255, 230, 80), 2, cv2.LINE_AA)
+                cv2.polylines(cam_view, [np.array(right_pts, dtype=np.int32)], False, (255, 230, 80), 2, cv2.LINE_AA)
+
+                num_pts = len(center_pts)
+                if num_pts >= 4:
+                    for ch_idx in [int(num_pts * 0.25), int(num_pts * 0.55), int(num_pts * 0.85)]:
+                        if ch_idx < num_pts:
+                            c_pt = center_pts[ch_idx]
+                            l_pt = left_pts[ch_idx]
+                            r_pt = right_pts[ch_idx]
+                            tip_y = max(c_pt[1] - 8, 0)
+                            tip_pt = (c_pt[0], tip_y)
+                            cv2.line(cam_view, l_pt, tip_pt, (255, 245, 160), 2, cv2.LINE_AA)
+                            cv2.line(cam_view, r_pt, tip_pt, (255, 245, 160), 2, cv2.LINE_AA)
+
+        canvas[cam_y1:cam_y2, cam_x1:cam_x2] = cam_view
+        cv2.putText(canvas, "CAMERA TRUC TIEP (Gazebo)", (cam_x1 + 12, cam_y1 + 22),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.52, (0, 215, 255), 1, cv2.LINE_AA)
+
+        if self.front_dist < 6.5 and self.obs_x > 0.0 and (abs(self.obs_y) < 0.50 or self.cut_in_active):
+            box_x1 = cam_x1 + 95
+            box_y1 = cam_y1 + 56
+            box_x2 = box_x1 + 370
+            box_y2 = box_y1 + 36
+            cv2.rectangle(canvas, (box_x1, box_y1), (box_x2, box_y2), (10, 10, 10), -1)
+            cv2.rectangle(canvas, (box_x1, box_y1), (box_x2, box_y2), (0, 0, 230), 2)
+            alert_txt = (
+                f"!! XE CAT NGANG: {self.front_dist:.2f} m !!"
+                if self.cut_in_active
+                else f"!! VAT CAN PHIA TRUOC: {self.front_dist:.2f} m !!"
+            )
+            cv2.putText(canvas, alert_txt, (box_x1 + 14, box_y1 + 24),
+                        cv2.FONT_HERSHEY_DUPLEX, 0.58, (0, 0, 255), 2, cv2.LINE_AA)
+
+        badge_x1 = cam_x1 + 14
+        badge_y1 = cam_y2 - 42
+        badge_x2 = badge_x1 + 225
+        badge_y2 = cam_y2 - 12
+        cv2.rectangle(canvas, (badge_x1, badge_y1), (badge_x2, badge_y2), (12, 12, 12), -1)
+        cv2.rectangle(canvas, (badge_x1, badge_y1), (badge_x2, badge_y2), (0, 180, 230), 2)
+        cv2.putText(canvas, f"{self.current_v:.2f} m/s ({self.current_v * 3.6:.1f} km/h)",
+                    (badge_x1 + 10, badge_y1 + 21), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (80, 255, 120), 2, cv2.LINE_AA)
+
+        # 3. Right Pane: Dashboard Cards
+        card_x1 = 648
+        card_w = 300
+        card_x2 = card_x1 + card_w
+
+        def draw_card_frame(y1, y2):
+            cv2.rectangle(canvas, (card_x1, y1), (card_x2, y2), (28, 28, 32), -1)
+            cv2.rectangle(canvas, (card_x1, y1), (card_x2, y2), (70, 60, 50), 1)
+
+        c1_y1, c1_y2 = 44, 142
+        draw_card_frame(c1_y1, c1_y2)
+        cv2.putText(canvas, "DONG HO VAN TOC", (card_x1 + 12, c1_y1 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 180, 180), 1, cv2.LINE_AA)
+        cv2.putText(canvas, f"Muc tieu: {self.v_ref:.2f} m/s", (card_x1 + 12, c1_y1 + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 180, 230), 1, cv2.LINE_AA)
+        cv2.putText(canvas, f"{self.current_v:.2f}", (card_x1 + 12, c1_y1 + 78), cv2.FONT_HERSHEY_SIMPLEX, 1.25, (0, 255, 0), 3, cv2.LINE_AA)
+        bar_x = card_x1 + 12
+        bar_y = c1_y1 + 86
+        bar_w = card_w - 24
+        bar_h = 7
+        cv2.rectangle(canvas, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (50, 50, 50), -1)
+        fill_ratio = float(np.clip(self.current_v / max(self.v_ref, 0.1), 0.0, 1.0))
+        cv2.rectangle(canvas, (bar_x, bar_y), (bar_x + int(bar_w * fill_ratio), bar_y + bar_h), (0, 255, 0), -1)
+
+        c2_y1, c2_y2 = 148, 230
+        draw_card_frame(c2_y1, c2_y2)
+        steer_deg = float(np.degrees(self.smoothed_delta))
+        cv2.putText(canvas, "HE THONG LAI ACKERMANN", (card_x1 + 12, c2_y1 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 180, 180), 1, cv2.LINE_AA)
+        cv2.putText(canvas, f"Goc lai: {steer_deg:+.1f} deg", (card_x1 + 12, c2_y1 + 42), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 2, cv2.LINE_AA)
+        sbar_x = card_x1 + 12
+        sbar_y = c2_y1 + 56
+        sbar_w = card_w - 24
+        sbar_h = 10
+        cv2.rectangle(canvas, (sbar_x, sbar_y), (sbar_x + sbar_w, sbar_y + sbar_h), (40, 40, 45), -1)
+        center_x = sbar_x + sbar_w // 2
+        cv2.line(canvas, (center_x, sbar_y - 2), (center_x, sbar_y + sbar_h + 2), (200, 200, 200), 2)
+        steer_norm = float(np.clip(steer_deg / 45.0, -1.0, 1.0))
+        target_ind_x = center_x + int(steer_norm * (sbar_w // 2))
+        cv2.rectangle(canvas, (min(center_x, target_ind_x), sbar_y + 1), (max(center_x, target_ind_x), sbar_y + sbar_h - 1), (0, 200, 255), -1)
+
+        c3_y1, c3_y2 = 236, 402
+        draw_card_frame(c3_y1, c3_y2)
+        cv2.putText(canvas, "RADAR MINI 2D (LIDAR)", (card_x1 + 12, c3_y1 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 180, 180), 1, cv2.LINE_AA)
+        radar_cx = card_x1 + card_w // 2
+        radar_cy = c3_y1 + 86
+        max_radar_r = 58
+        cv2.circle(canvas, (radar_cx, radar_cy), int(max_radar_r * 0.33), (45, 50, 45), 1, cv2.LINE_AA)
+        cv2.circle(canvas, (radar_cx, radar_cy), int(max_radar_r * 0.66), (50, 60, 50), 1, cv2.LINE_AA)
+        cv2.circle(canvas, (radar_cx, radar_cy), max_radar_r, (60, 75, 60), 1, cv2.LINE_AA)
+        cv2.line(canvas, (radar_cx - max_radar_r, radar_cy), (radar_cx + max_radar_r, radar_cy), (45, 55, 45), 1)
+        cv2.line(canvas, (radar_cx, radar_cy - max_radar_r), (radar_cx, radar_cy + max_radar_r), (45, 55, 45), 1)
+        cv2.rectangle(canvas, (radar_cx - 5, radar_cy - 10), (radar_cx + 5, radar_cy + 10), (0, 255, 0), -1)
+        if self.front_dist < 7.5 and self.obs_x > 0.0:
+            scale = max_radar_r / 7.5
+            obs_px = radar_cx - int(self.obs_y * scale)
+            obs_py = radar_cy - int(self.obs_x * scale)
+            if (radar_cx - max_radar_r <= obs_px <= radar_cx + max_radar_r) and (radar_cy - max_radar_r <= obs_py <= radar_cy + max_radar_r):
+                cv2.rectangle(canvas, (obs_px - 4, obs_py - 4), (obs_px + 4, obs_py + 4), (0, 0, 255), -1)
+        pos_str = f"y_road: {self.current_y_road:+.2f}m | ey: {self.lateral_error:+.2f}m"
+        cv2.putText(canvas, pos_str, (card_x1 + 12, c3_y2 - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 215, 255), 1, cv2.LINE_AA)
+
+        c4_y1, c4_y2 = 408, 494
+        draw_card_frame(c4_y1, c4_y2)
+        cv2.putText(canvas, "TRANG THAI KICH BAN", (card_x1 + 12, c4_y1 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (180, 180, 180), 1, cv2.LINE_AA)
+        badge_rect = (card_x1 + 12, c4_y1 + 30, card_w - 24, 38)
+        if not self.race_started:
+            badge_color = (60, 60, 60)
+            badge_text = "CHO LENH KHOI DONG"
+        elif self.fsm_state == "RAMP_STRAIGHT":
+            badge_color = (30, 90, 200)
+            badge_text = "1. BAM CONG NHANH NHAP LAN"
+        elif self.fsm_state == "MERGING":
+            badge_color = (200, 120, 0)
+            badge_text = "2. DANH LAI NHAP LAN CHINH"
+        elif self.fsm_state == "NORMAL" and self.cut_in_active:
+            badge_color = (0, 85, 220)
+            badge_text = "3. PHANH NHUONG XE CAT NGANG"
+        elif self.fsm_state == "NORMAL":
+            badge_color = (40, 160, 50)
+            badge_text = "3. CAO TOC 3.20 M/S (-0.25m)"
+        elif self.fsm_state == "SAFE_STOP":
+            badge_color = (0, 0, 200)
+            badge_text = "DUNG AN TOAN"
+        else:
+            badge_color = (50, 50, 50)
+            badge_text = "DANG XU LY..."
+        cv2.rectangle(canvas, (badge_rect[0], badge_rect[1]), (badge_rect[0] + badge_rect[2], badge_rect[1] + badge_rect[3]), badge_color, -1)
+        cv2.putText(canvas, badge_text, (badge_rect[0] + 6, badge_rect[1] + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 2, cv2.LINE_AA)
+
+        cv2.putText(canvas, "Controller v3.20 | High-Speed VI-NMPC", (canvas_w - 310, canvas_h - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 120, 120), 1, cv2.LINE_AA)
+        return canvas
+
+    # ==================== BỘ GIẢI NMPC TỐC ĐỘ CAO (20Hz) ====================
     def init_nmpc_solver(self):
         x = ca.SX.sym('x'); y = ca.SX.sym('y'); theta = ca.SX.sym('theta'); v = ca.SX.sym('v')
         states = ca.vertcat(x, y, theta, v)
         n_states = states.numel()
-
         a = ca.SX.sym('a'); delta = ca.SX.sym('delta')
         controls = ca.vertcat(a, delta)
         n_controls = controls.numel()
-
         rhs = ca.vertcat(
             v * ca.cos(theta),
             v * ca.sin(theta),
@@ -465,94 +645,75 @@ class AutonomousNMPCNode(Node):
             a
         )
         f = ca.Function('f', [states, controls], [rhs])
-
         X = ca.SX.sym('X', n_states, self.N + 1)
         U = ca.SX.sym('U', n_controls, self.N)
-        P = ca.SX.sym('P', n_states + 4) # [x0, y0, theta0, v0, y_ref, v_ref, obs_x, obs_y]
 
-        obj = 0  
-        g = []   
+        idx_y_ref = 4
+        idx_th_ref = 4 + (self.N + 1)
+        idx_v_ref = 4 + 2 * (self.N + 1)
+        idx_obs_x = idx_v_ref + 1
+        idx_obs_y = idx_v_ref + 2
+        P = ca.SX.sym('P', idx_obs_y + 1)
 
-        # Trọng số chi phí tối ưu hóa
-        Q_y = 50.0     # Trọng số bám chặt tim làn bên phải
-        Q_theta = 20.0 # Trọng số triệt tiêu góc lệch xe
-        Q_v = 3.0      # Duy trì tốc độ
-        R_a = 0.1
-        R_delta = 3.5  # Phạt lái gấp để xe chạy mượt
-        W_obs = 35.0   # Né vật cản LiDAR
+        obj = 0
+        g = [X[:, 0] - P[:4]]
 
-        g.append(X[:, 0] - P[:4])
+        Q_y = 110.0       # Giữ chặt tâm làn ở 3.2 m/s
+        Q_theta = 55.0    # Chống lắc góc hướng ở tốc độ cao
+        Q_v = 4.5
+        R_a = 0.4
+        R_delta = 8.0
+        R_ddelta = 24.0   # Khử giật vô lăng ở tốc độ cao
+        W_obs = 12.0
 
         for k in range(self.N):
             st = X[:, k]
             con = U[:, k]
+            y_ref_k = P[idx_y_ref + k]
+            th_ref_k = P[idx_th_ref + k]
 
-            obj += Q_y * (st[1] - P[4])**2 + Q_theta * (st[2])**2 + Q_v * (st[3] - P[5])**2
+            obj += Q_y * (st[1] - y_ref_k)**2 + Q_theta * (st[2] - th_ref_k)**2 + Q_v * (st[3] - P[idx_v_ref])**2
             obj += R_a * (con[0])**2 + R_delta * (con[1])**2
+            if k > 0:
+                prev_con = U[:, k - 1]
+                obj += R_ddelta * (con[1] - prev_con[1])**2
 
-            dist_to_obs = ca.sqrt((st[0] - P[6])**2 + (st[1] - P[7])**2)
-            obj += W_obs / (dist_to_obs**2 + 0.1)
+            dx = st[0] - P[idx_obs_x]
+            dy = st[1] - P[idx_obs_y]
+            obs_penalty = W_obs * ca.exp(-(dx**2 / 2.2 + dy**2 / 0.16))
+            obj += obs_penalty
 
-            st_next = X[:, k+1]
+            st_next = X[:, k + 1]
             st_step = st + self.dt * f(st, con)
             g.append(st_next - st_step)
 
+        st_N = X[:, self.N]
+        obj += (2.5 * Q_y) * (st_N[1] - P[idx_y_ref + self.N])**2
+        obj += (2.5 * Q_theta) * (st_N[2] - P[idx_th_ref + self.N])**2
+
         OPT_variables = ca.vertcat(ca.reshape(X, -1, 1), ca.reshape(U, -1, 1))
         nlp_prob = {'f': obj, 'x': OPT_variables, 'g': ca.vertcat(*g), 'p': P}
-        
-        opts = {'ipopt.print_level': 0, 'print_time': 0, 'ipopt.sb': 'yes', 'ipopt.max_iter': 40}
-        self.solver = ca.nlpsol('solver', 'ipopt', nlp_prob, opts)
 
+        opts = {
+            'ipopt.print_level': 0,
+            'print_time': 0,
+            'ipopt.sb': 'yes',
+            'ipopt.max_iter': 80,
+            'ipopt.tol': 1e-4
+        }
+        self.solver = ca.nlpsol('solver', 'ipopt', nlp_prob, opts)
         self.lbx = []
         self.ubx = []
-
-        # Ràng buộc trạng thái an toàn trong NMPC:
-        # Cho phép y trong khoảng [-0.65, +0.65]m để xe đủ không gian chuyển làn vượt vật cản
         for _ in range(self.N + 1):
-            self.lbx += [-ca.inf, -0.65, -0.75, 0.0]
-            self.ubx += [ ca.inf,  0.65,  0.75, 3.0]
-
+            self.lbx += [-ca.inf, -1.75, -0.75, 0.0]
+            self.ubx += [ ca.inf,  1.50,  0.75, 3.8]
         for _ in range(self.N):
-            self.lbx += [-3.0, -0.45]  # Gia tốc [-3.0, 1.8] m/s², góc lái [-0.45, 0.45] rad
-            self.ubx += [ 1.8,  0.45]
-
+            self.lbx += [-4.0, -0.45]
+            self.ubx += [ 2.5,  0.45]
         self.lbg = [0.0] * ((self.N + 1) * n_states)
         self.ubg = [0.0] * ((self.N + 1) * n_states)
 
-    # ==================== CƠ CHẾ SAFE STOP & VÒNG LẶP ĐIỀU KHIỂN ====================
-    def check_safety_constraints(self):
-        """
-        Kiểm tra toàn diện các ràng buộc an toàn của xe:
-        1. Lệch khỏi quỹ đạo cho phép
-        2. Mất lái góc hướng
-        3. Mất dấu vạch kẻ đường liên tục
-        """
-        violations = []
-
-        # Trong trạng thái OVERTAKING hoặc RETURNING:
-        # Xe đang chủ động chuyển làn (từ y=0m sang y=0.50m rồi về y=0m).
-        # Chỉ báo vi phạm nếu xe lao ra khỏi ranh giới đường (> 0.68m) hoặc mất lái nghiêm trọng (> 40 độ)
-        if self.fsm_state in ("OVERTAKING", "RETURNING"):
-            if abs(self.lateral_error) > 0.68:
-                violations.append(f"XE RA KHỎI ĐƯỜNG (|y| = {abs(self.lateral_error):.2f}m > 0.68m)")
-            if abs(self.heading_error) > 0.70:
-                violations.append(f"MẤT LÁI GÓC HƯỚNG KHI VƯỢT (|theta| = {np.degrees(abs(self.heading_error)):.1f}° > 40°)")
-            if self.front_dist < 0.25:
-                violations.append(f"NGUY CƠ VA CHẠM TRỰC DIỆN ({self.front_dist:.2f}m < 0.25m)")
-
-        elif self.fsm_state == "NORMAL":
-            # Khi bám làn bình thường bên phải:
-            if abs(self.lateral_error) > self.max_allowed_lane_deviation:
-                violations.append(f"LỆCH LÀN QUÁ MỨC (|e_y| = {abs(self.lateral_error):.2f}m > {self.max_allowed_lane_deviation:.2f}m)")
-            if abs(self.heading_error) > self.max_allowed_heading_deviation:
-                violations.append(f"MẤT LÁI GÓC HƯỚNG (|theta| = {np.degrees(abs(self.heading_error)):.1f}° > {np.degrees(self.max_allowed_heading_deviation):.1f}°)")
-            if self.lane_lost_counter > self.max_lane_lost_frames:
-                violations.append(f"MẤT TẦM NHÌN LÀN ĐƯỜNG ({self.lane_lost_counter} frames)")
-
-        return violations
-
     def _publish_cmd(self, v_cmd, omega_cmd):
-        """Xuất lệnh điều khiển ra controller và cmd_vel"""
         msg_stamped = TwistStamped()
         msg_stamped.header.stamp = self.get_clock().now().to_msg()
         msg_stamped.header.frame_id = 'base_link'
@@ -566,190 +727,169 @@ class AutonomousNMPCNode(Node):
         self.cmd_pub_unstamped.publish(msg_unstamped)
         self.cmd_vel_pub.publish(msg_unstamped)
 
+    # ==================== VÒNG LẶP ĐIỀU KHIỂN CHÍNH (20Hz) ====================
     def control_loop(self):
-        # 0. NẾU CHƯA CÓ LỆNH KHỞI CHẠY TỪ TERMINAL -> XE ĐỨNG YÊN HOÀN TOÀN
+        now = self.get_clock().now()
         if not self.race_started:
             self.current_cmd_v = 0.0
-            safety_msg = String()
-            safety_msg.data = "WAITING_FOR_START: Xe đang chờ lệnh START từ terminal..."
-            self.safety_pub.publish(safety_msg)
+            self.smoothed_delta = 0.0
             self._publish_cmd(0.0, 0.0)
+            safety_msg = String()
+            safety_msg.data = "WAITING_FOR_START: Chờ lệnh START từ terminal..."
+            self.safety_pub.publish(safety_msg)
             return
 
         safety_msg = String()
-        now = self.get_clock().now()
-
-        # Nếu có lệnh phanh khẩn cấp cưỡng bức từ người dùng (mode < 0)
         if self.emergency_brake:
             self.safe_stop_active = True
-            self.safe_stop_reason = "PHANH KHẨN CẤP TỪ USER"
-            safety_msg.data = "SAFE_STOP_ACTIVE: LỆNH PHANH KHẨN CẤP TỪ USER"
-            self.safety_pub.publish(safety_msg)
             self.current_cmd_v = 0.0
             self._publish_cmd(0.0, 0.0)
+            safety_msg.data = "SAFE_STOP: Phanh khẩn cấp từ người dùng"
+            self.safety_pub.publish(safety_msg)
             return
 
-        # =========================================================================
-        # 1. MÁY TRẠNG THÁI (FSM): BÁM LÀN - SAFE STOP 5S - ĐÁNH GIÁ 360° - VƯỢT VẬT CẢN
-        # =========================================================================
+        wx = float(self.world_x)
+        wy = float(self.current_y_road)
 
-        # --- TRẠNG THÁI 1: NORMAL (Bám làn bên phải) ---
-        if self.fsm_state == "NORMAL":
-            # Kiểm tra các điều kiện cần Safe Stop (Vật cản hoặc vi phạm an toàn)
-            violations = self.check_safety_constraints()
-            need_stop = False
-            reason = ""
-
-            if self.front_dist < self.safe_obstacle_dist and self.obs_x > 0.0:
-                need_stop = True
-                reason = f"VẬT CẢN PHÍA TRƯỚC {self.front_dist:.2f}m"
-            elif len(violations) > 0:
-                need_stop = True
-                reason = " | ".join(violations)
-
-            if need_stop:
-                self.fsm_state = "SAFE_STOP_WAITING"
-                self.safe_stop_start_time = now
-                self.safe_stop_active = True
-                self.safe_stop_reason = reason
-                self.current_cmd_v = 0.0
-                self.get_logger().warn(
-                    f"\n🛑 [SAFE STOP KÍCH HOẠT]: {reason}!\n"
-                    f"   Xe dừng an toàn tại chỗ và bắt đầu đếm ngược 5s đánh giá an toàn...\n"
-                )
-                safety_msg.data = f"SAFE_STOP_WAITING: {reason} [0.0/5.0s]"
-                self.safety_pub.publish(safety_msg)
-                self._publish_cmd(0.0, 0.0)
-                return
-
-        # --- TRẠNG THÁI 2: SAFE_STOP_WAITING (Dừng an toàn 5s & đánh giá xung quanh) ---
-        if self.fsm_state == "SAFE_STOP_WAITING":
-            self.safe_stop_active = True
-            time_stopped = (now - self.safe_stop_start_time).nanoseconds * 1e-9 if self.safe_stop_start_time else 0.0
-            is_safe, details = self.check_surrounding_safety()
-
-            if time_stopped < self.safe_stop_duration:
-                # Đang trong 5 giây dừng chờ an toàn: xe giữ đứng yên và đếm ngược
-                self.safe_stop_reason = f"Dừng an toàn 5s. Đang quan sát 360° [{time_stopped:.1f}/5.0s]"
-                safety_msg.data = f"SAFE_STOP_WAITING: {self.safe_stop_reason} ({details})"
-                self.safety_pub.publish(safety_msg)
-
-                self.current_cmd_v = 0.0
-                self._publish_cmd(0.0, 0.0)
-                return
-            else:
-                # =============================================================
-                # ĐÃ ĐỦ 5 GIÂY ĐẾM NGƯỢC -> CHO XE TIẾP TỤC CHẠY!
-                # =============================================================
-                self.safe_stop_active = False
-                self.lane_lost_counter = 0
-
-                # Kiểm tra nếu phía trước có vật cản (< 1.2m) -> Đánh lái chuyển làn trái để vượt
-                if self.front_dist < 1.2 or self.min_obstacle_dist < 1.2:
-                    self.fsm_state = "OVERTAKING"
-                    self.target_lateral_offset = 0.50 # Chuyển sang làn trái (+0.50m)
-                    self.overtake_start_x = self.pos_x
-                    self.current_cmd_v = 0.55 # Mồi vận tốc xuất phát để vượt ma sát tĩnh Gazebo
-
-                    self.get_logger().info("\n" + "="*70)
-                    self.get_logger().info(f"🚀 [HẾT 5S ĐÁNH GIÁ AN TOÀN]: {details}")
-                    self.get_logger().info("   ==> BẮT ĐẦU CHO XE TIẾP TỤC CHẠY: ĐÁNH LÁI CHUYỂN LÀN TRÁI VƯỢT VẬT CẢN!")
-                    self.get_logger().info("="*70 + "\n")
-                    safety_msg.data = f"OVERTAKE_ACTIVE: Hết 5s -> Đánh lái chuyển làn vượt vật cản! ({details})"
-                    self.safety_pub.publish(safety_msg)
-
-                else:
-                    # Phía trước thông thoáng -> Tiếp tục chạy thẳng bám làn phải
-                    self.fsm_state = "NORMAL"
-                    self.target_lateral_offset = 0.0
-                    self.current_cmd_v = 0.55
-
-                    self.get_logger().info("\n" + "="*70)
-                    self.get_logger().info(f"🟢 [HẾT 5S ĐÁNH GIÁ AN TOÀN]: Đường thông thoáng ({details})")
-                    self.get_logger().info("   ==> BẮT ĐẦU CHO XE TIẾP TỤC CHẠY BÁM LÀN!")
-                    self.get_logger().info("="*70 + "\n")
-                    safety_msg.data = f"STATUS_OK: Hết 5s -> Xe tiếp tục chạy bám làn ({details})"
-                    self.safety_pub.publish(safety_msg)
-
-        # --- TRẠNG THÁI 3: OVERTAKING (Chuyển làn sang trái và vượt vật cản) ---
-        elif self.fsm_state == "OVERTAKING":
-            dx = self.pos_x - self.overtake_start_x
-            # Điều kiện vượt xong:
-            # 1. Đã đi được quãng đường dx >= 2.2m
-            # 2. VÀ khoảng cách bên phải xe thông thoáng >= 0.50m (vật cản đã ở sau đuôi xe)
-            passed_obstacle = (dx >= 2.2 or (self.obs_x < 0.0 and dx >= 1.6)) and (self.right_dist >= 0.50)
-
-            if passed_obstacle:
-                self.fsm_state = "RETURNING"
-                self.target_lateral_offset = 0.0 # Mục tiêu trở về làn bên phải
-                self.get_logger().info("\n" + "="*70)
-                self.get_logger().info(f"🔄 [VƯỢT XONG VẬT CẢN - dx={dx:.2f}m]: Làn phải thông thoáng (Phải={self.right_dist:.2f}m)!")
-                self.get_logger().info("   ==> ĐÁNH LÁI TRỞ VỀ LÀN BÊN PHẢI VÀ TIẾP TỤC HÀNH TRÌNH!")
-                self.get_logger().info("="*70 + "\n")
-                safety_msg.data = "RETURNING_TO_LANE: Đã vượt xong vật cản. Đang đánh lái về làn phải."
-                self.safety_pub.publish(safety_msg)
-            else:
-                safety_msg.data = f"OVERTAKING: Đang vượt ở làn trái (Tiến độ: {dx:.1f}m/2.2m | Phải: {self.right_dist:.2f}m)"
-                self.safety_pub.publish(safety_msg)
-
-        # --- TRẠNG THÁI 4: RETURNING (Đánh lái về lại làn phải) ---
-        elif self.fsm_state == "RETURNING":
-            # Khi xe đã căn chỉnh ổn định trong làn phải
-            if abs(self.lateral_error) < 0.15 and abs(self.heading_error) < 0.20:
-                self.fsm_state = "NORMAL"
-                self.get_logger().info("✅ [HOÀN TẤT VƯỢT]: Đã về làn bên phải an toàn và ổn định. Tiếp tục bám làn đường!")
-                safety_msg.data = "STATUS_OK: Bám làn phải ổn định sau khi vượt"
-                self.safety_pub.publish(safety_msg)
-            else:
-                safety_msg.data = f"RETURNING: Đang căn chỉnh về tim làn phải (e_y={self.lateral_error:+.2f}m)"
-                self.safety_pub.publish(safety_msg)
-
-        # =========================================================================
-        # 2. KIỂM TRA RÀNG BUỘC AN TOÀN TRONG KHI DI CHUYỂN
-        # =========================================================================
-        violations = self.check_safety_constraints()
-
-        if len(violations) > 0:
-            # Nếu vi phạm trong khi di chuyển -> chuyển về Safe Stop 5s để tự phục hồi
-            self.fsm_state = "SAFE_STOP_WAITING"
+        if self.front_dist < 0.40 and self.left_dist < 0.30 and self.right_dist < 0.20:
+            self.fsm_state = "SAFE_STOP"
             self.safe_stop_start_time = now
             self.safe_stop_active = True
-            reason = " | ".join(violations)
-            self.safe_stop_reason = reason
-            safety_msg.data = f"SAFE_STOP_WAITING: {reason} [0.0/5.0s]"
-            self.safety_pub.publish(safety_msg)
-
             self.current_cmd_v = 0.0
             self._publish_cmd(0.0, 0.0)
-            self.get_logger().warn(f"🛑 [SAFE STOP]: {reason} => Dừng 5s đánh giá an toàn...")
+            safety_msg.data = "SAFE_STOP: Vật cản phong tỏa hoàn toàn!"
+            self.safety_pub.publish(safety_msg)
             return
 
-        # =========================================================================
-        # 3. GIẢI BÀI TOÁN TỐI ƯU NMPC VỚI DỰ BÁO QUỸ ĐẠO & CAMERA GÓC CAO
-        # =========================================================================
-        self.safe_stop_active = False
-        current_ey = self.lateral_error
-        current_etheta = self.heading_error + 0.08 * self.imu_yaw_rate
+        if self.fsm_state == "SAFE_STOP":
+            time_stopped = (now - self.safe_stop_start_time).nanoseconds * 1e-9 if self.safe_stop_start_time else 0.0
+            if time_stopped < self.safe_stop_duration:
+                self.current_cmd_v = 0.0
+                self._publish_cmd(0.0, 0.0)
+                safety_msg.data = f"SAFE_STOP: Đang đếm ngược [{time_stopped:.1f}/{self.safe_stop_duration:.0f}s]"
+                self.safety_pub.publish(safety_msg)
+                return
+            else:
+                self.safe_stop_active = False
+                self.fsm_state = "RAMP_STRAIGHT"
+                self.target_y_road = wy
+                self.current_cmd_v = 0.40
+
+        elif self.fsm_state == "RAMP_STRAIGHT":
+            self.cut_in_active = False
+            y_curve, _ = self.get_road_reference(wx)
+            self.target_y_road = y_curve
+            safety_msg.data = f"RAMP_CURVE: x={wx:.1f}m | y_ref={y_curve:+.2f}m"
+            self.safety_pub.publish(safety_msg)
+            if wx >= 32.0:
+                self.fsm_state = "MERGING"
+                self.get_logger().info("🔀 [NHẬP LÀN] x=32m → Bắt đầu nhập vào làn chính!")
+                safety_msg.data = "MERGING: Đang nhập vào làn chính!"
+                self.safety_pub.publish(safety_msg)
+
+        elif self.fsm_state == "MERGING":
+            self.cut_in_active = False
+            y_curve, _ = self.get_road_reference(wx)
+            self.target_y_road = y_curve
+            safety_msg.data = f"MERGING: x={wx:.1f}m | y_target={self.target_y_road:+.2f}m"
+            self.safety_pub.publish(safety_msg)
+            if wx >= 56.0 and abs(wy - self.LANE_RIGHT_Y) < 0.18:
+                self.fsm_state = "NORMAL"
+                self.target_y_road = self.LANE_RIGHT_Y
+                self.get_logger().info("✅ [NHẬP LÀN HOÀN THÀNH] Tăng tốc lên 3.20 m/s trên làn chính (-0.25m)!")
+                safety_msg.data = "NORMAL: Tăng tốc hành trình 3.20 m/s!"
+                self.safety_pub.publish(safety_msg)
+
+        elif self.fsm_state == "NORMAL":
+            self.target_y_road = self.LANE_RIGHT_Y
+            in_my_lane = (0.35 <= self.front_dist <= 6.5 and self.obs_x > 0.0 and abs(self.obs_y) < 0.30)
+            cutting_across = (
+                0.35 <= self.front_dist <= 7.0 and self.obs_x > 0.0 and
+                abs(self.obs_y) < 0.54 and self.obs_vy < -0.04
+            )
+            self.cut_in_active = bool(in_my_lane or cutting_across)
+
+            if self.cut_in_active:
+                safety_msg.data = f"CUT_IN_YIELD: Xe cắt ngang cách {self.front_dist:.1f}m (vy={self.obs_vy:+.2f}m/s)"
+                self.safety_pub.publish(safety_msg)
+            else:
+                safety_msg.data = f"HIGHWAY_3.2: Bám làn chính | x={wx:.1f}m"
+                self.safety_pub.publish(safety_msg)
+
+        # 2. GIẢI BÀI TOÁN TỐI ƯU NMPC THEO QUỸ ĐẠO CONG PHÍA TRƯỚC
+        y0 = float(np.clip(self.current_y_road, -1.70, 1.45))
+        psi0 = float(self.imu_yaw)
         current_v = max(self.current_v, 0.0)
+        cos_yaw = float(np.cos(psi0))
+        sin_yaw = float(np.sin(psi0))
 
-        # Vận tốc mục tiêu: 1.2 m/s khi vượt/về làn, 1.5 m/s khi chạy thẳng bình thường
-        active_v_ref = 1.2 if self.fsm_state in ("OVERTAKING", "RETURNING") else self.v_ref
+        # Điều chỉnh vận tốc mục tiêu (ACC tốc độ cao khi phát hiện xe cắt ngang)
+        if self.fsm_state == "RAMP_STRAIGHT":
+            target_v = 1.15
+        elif self.fsm_state == "MERGING":
+            target_v = 1.35
+        elif self.fsm_state == "NORMAL" and self.cut_in_active:
+            if self.front_dist < 1.55:
+                target_v = 0.0
+            else:
+                target_v = float(np.clip(0.95 * (self.front_dist - 1.80) + 1.25, 0.0, self.v_ref))
+        else:
+            target_v = self.v_ref
 
-        current_state = np.array([0.0, current_ey, current_etheta, current_v])
+        v_pred = max(current_v, 0.8)
+        y_refs = []
+        th_refs = []
+        x_init_guess = np.zeros((4, self.N + 1))
+        for k in range(self.N + 1):
+            x_rel_k = k * v_pred * self.dt
+            y_rk, th_rk = self.get_road_reference(wx + x_rel_k)
+            y_refs.append(y_rk)
+            th_refs.append(th_rk)
+            x_init_guess[0, k] = x_rel_k
+            x_init_guess[1, k] = y_rk
+            x_init_guess[2, k] = th_rk
+            x_init_guess[3, k] = target_v
+
+        if wx >= 34.0 and self.front_dist < 8.0 and not self.cut_in_active:
+            obs_x_road = float(cos_yaw * self.obs_x - sin_yaw * self.obs_y)
+            obs_y_road = float(y0 + sin_yaw * self.obs_x + cos_yaw * self.obs_y)
+        else:
+            obs_x_road = 30.0
+            obs_y_road = 5.0
+
         p_val = np.concatenate([
-            current_state,
-            [self.target_lateral_offset, active_v_ref, self.obs_x, self.obs_y]
+            np.array([0.0, y0, psi0, current_v]),
+            np.array(y_refs),
+            np.array(th_refs),
+            np.array([target_v, obs_x_road, obs_y_road])
         ])
-        x0 = np.zeros(((self.N + 1) * 4 + self.N * 2, 1))
+
+        x0_sol = np.vstack([
+            x_init_guess.reshape((-1, 1), order='F'),
+            np.zeros((self.N * 2, 1))
+        ])
 
         try:
-            res = self.solver(x0=x0, lbx=self.lbx, ubx=self.ubx, lbg=self.lbg, ubg=self.ubg, p=p_val)
+            res = self.solver(x0=x0_sol, lbx=self.lbx, ubx=self.ubx, lbg=self.lbg, ubg=self.ubg, p=p_val)
             u_opt = res['x'][(self.N + 1) * 4:]
-            a_cmd = float(u_opt[0])
-            delta_cmd = float(u_opt[1])
+            raw_delta_cmd = float(u_opt[1])
 
-            # Vẽ quỹ đạo tương lai lên RViz
-            x_opt = res['x'][:(self.N + 1) * 4].full().reshape((4, self.N + 1))
+            # Giới hạn chặt góc lái ở tốc độ cao 3.2 m/s để tránh văng đuôi
+            if self.fsm_state == "NORMAL":
+                raw_delta_cmd = float(np.clip(raw_delta_cmd, -np.radians(11), np.radians(11)))
+            else:
+                raw_delta_cmd = float(np.clip(raw_delta_cmd, -np.radians(22), np.radians(22)))
+
+            x_opt = res['x'][:(self.N + 1) * 4].full().reshape((4, self.N + 1), order='F')
+
+            self.latest_trajectory = []
+            for k in range(self.N + 1):
+                dx_r = float(x_opt[0, k])
+                dy_r = float(x_opt[1, k]) - y0
+                bx = cos_yaw * dx_r + sin_yaw * dy_r
+                by = -sin_yaw * dx_r + cos_yaw * dy_r
+                self.latest_trajectory.append((bx, by))
+
             marker = Marker()
             marker.header.frame_id = "base_link"
             marker.header.stamp = self.get_clock().now().to_msg()
@@ -757,43 +897,38 @@ class AutonomousNMPCNode(Node):
             marker.id = 0
             marker.type = Marker.LINE_STRIP
             marker.action = Marker.ADD
-            marker.scale.x = 0.08
-            if self.fsm_state == "OVERTAKING":
-                marker.color.r = 1.0; marker.color.g = 0.8; marker.color.b = 0.0; marker.color.a = 0.95
-            elif self.fsm_state == "RETURNING":
-                marker.color.r = 0.6; marker.color.g = 0.2; marker.color.b = 1.0; marker.color.a = 0.95
-            else:
-                marker.color.r = 0.0; marker.color.g = 1.0; marker.color.b = 0.2; marker.color.a = 0.90
-
+            marker.scale.x = 0.06
+            marker.color.r = 0.0; marker.color.g = 0.8; marker.color.b = 1.0; marker.color.a = 0.95
             marker.points = []
-            for k in range(self.N + 1):
+            for (px, py) in self.latest_trajectory:
                 p = Point()
-                p.x = float(x_opt[0, k])
-                p.y = float(x_opt[1, k])
+                p.x = px
+                p.y = py
                 p.z = 0.05
                 marker.points.append(p)
             self.trajectory_pub.publish(marker)
-
         except Exception as e:
-            self.get_logger().error(f"Lỗi bộ giải NMPC (Infeasible): {e} => Tạm dừng 0.5s")
-            a_cmd = -2.0
-            delta_cmd = 0.0
+            self.get_logger().error(f"Lỗi bộ giải NMPC: {e}")
+            raw_delta_cmd = self.smoothed_delta
 
-        # Tính toán vận tốc điều khiển
-        self.current_cmd_v = float(np.clip(
-            self.current_cmd_v + a_cmd * self.dt,
-            0.0,
-            active_v_ref
-        ))
-        # Đảm bảo vận tốc mồi để không bị kẹt ma sát tĩnh khi bắt đầu chạy
-        if self.current_cmd_v < 0.35 and active_v_ref > 0.0:
-            self.current_cmd_v = 0.45
+        # 3. BỘ LỌC LÀM MƯỢT GÓC LÁI & PHANH CHỦ ĐỘNG TỐC ĐỘ CAO
+        delta_change = float(np.clip(raw_delta_cmd - self.smoothed_delta,
+                                     -self.max_delta_slew, self.max_delta_slew))
+        slew_limited = self.smoothed_delta + delta_change
+        self.smoothed_delta = float(0.25 * self.smoothed_delta + 0.75 * slew_limited)
 
-        v_cmd = self.current_cmd_v
-        v_calc = max(v_cmd, 0.35)
-        omega_cmd = float((v_calc / self.L) * np.tan(delta_cmd))
+        decel_step = self.max_accel_step * 3.0 if self.cut_in_active else self.max_accel_step * 1.5
+        if self.current_cmd_v < target_v:
+            self.current_cmd_v = min(target_v, self.current_cmd_v + self.max_accel_step)
+        elif self.current_cmd_v > target_v:
+            self.current_cmd_v = max(target_v, self.current_cmd_v - decel_step)
 
+        v_cmd = float(self.current_cmd_v)
+        omega_cmd = float((v_cmd / self.L) * np.tan(self.smoothed_delta))
+        omega_cmd = float(np.clip(omega_cmd, -3.0, 3.0))
         self._publish_cmd(v_cmd, omega_cmd)
+        self.log_evaluation_data()
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -804,6 +939,7 @@ def main(args=None):
         pass
     node.destroy_node()
     rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()

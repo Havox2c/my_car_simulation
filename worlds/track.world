@@ -11,16 +11,16 @@
       <uri>model://ground_plane</uri>
     </include>
 
-    <!-- Sa hình đường đua 20m x 4m -->
+    <!-- Sa hình đường cao tốc 80m x 4m tích hợp nhánh nhập làn -->
     <include>
       <uri>model://race_track</uri>
-      <pose>10 0 0.001 0 0 0</pose> <!-- Đặt tâm sa hình tại x=10m, nâng 1mm để nổi trên ground_plane -->
+      <pose>40 0 0.001 0 0 0</pose> <!-- Đặt tâm sa hình tại x=40m (kéo dài từ x=0m đến x=80m) -->
     </include>
 
-    <!-- Góc nhìn Camera mặc định - quan sát toàn bộ đường từ trên cao -->
+    <!-- Góc nhìn Camera mặc định - quan sát toàn cảnh cao tốc và nhánh nhập làn -->
     <gui fullscreen='0'>
       <camera name='user_camera'>
-        <pose>10 -8 12 0 0.8 1.57</pose> <!-- Nhìn chéo từ phía trên -->
+        <pose>40 -18 28 0 0.72 1.57</pose> <!-- Nhìn toàn cảnh từ trên cao nghiêng 45 độ -->
       </camera>
     </gui>
 
