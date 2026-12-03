@@ -1,0 +1,7 @@
+# GPU Dependencies for YOLOPv2 (e.g. NVIDIA RTX A1000)
+# Install PyTorch matching your CUDA toolkit version, e.g. CUDA 12.1 / 11.8:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.21.0
+opencv-python>=4.5.4

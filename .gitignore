@@ -4,3 +4,5 @@ log/
 .vscode/
 *.pyc
 __pycache__/
+weights/*.pt
+weights/*.onnx

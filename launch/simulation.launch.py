@@ -128,6 +128,27 @@ def generate_launch_description():
         ]
     )
 
+    yolopv2_node = TimerAction(
+        period=19.0,
+        actions=[
+            Node(
+                package='my_car_simulation',
+                executable='yolopv2_node.py',
+                name='yolopv2_perception_node',
+                output='screen',
+                parameters=[{
+                    'use_sim_time': True,
+                    'use_gpu': True,
+                    'use_fp16': True,
+                    'img_size': 640,
+                    'conf_thres': 0.30,
+                    'iou_thres': 0.45,
+                    'weights_path': os.path.join(pkg_share, 'weights', 'yolopv2.pt'),
+                }],
+            )
+        ]
+    )
+
     nmpc_node = TimerAction(
         period=20.0,
         actions=[
@@ -197,6 +218,7 @@ def generate_launch_description():
         spawn_traffic_car,
         joint_state_broadcaster_spawner,
         ackermann_steering_controller_spawner,
+        yolopv2_node,
         nmpc_node,
         traffic_car_node,
         sensor_monitor_node,

@@ -7,6 +7,7 @@ endif()
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 
@@ -21,7 +22,9 @@ if(BUILD_TESTING)
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
-install(DIRECTORY launch urdf config models worlds
+ament_python_install_package(${PROJECT_NAME})
+
+install(DIRECTORY launch urdf config models worlds weights
   DESTINATION share/${PROJECT_NAME}
 )
 
@@ -29,10 +32,12 @@ install(
   PROGRAMS
     scripts/sensor_monitor_node.py
     scripts/nmpc_node.py
+    scripts/yolopv2_node.py
     scripts/race_commander_node.py
     scripts/stop_car.py
     scripts/plot_evaluation_metrics.py
     scripts/traffic_car_node.py
+    scripts/download_yolopv2_weights.sh
   DESTINATION lib/${PROJECT_NAME}
 )
 ament_package()

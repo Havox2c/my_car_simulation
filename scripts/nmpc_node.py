@@ -2,11 +2,12 @@
 """
 Node: High-Speed Autonomous NMPC Controller (20Hz, 3.20 m/s Highway & Cut-In)
 Mô tả: Bộ điều khiển bám làn tối ưu phi tuyến NMPC tần số cao 20Hz kết hợp hợp nhất
-Thị giác – Quán tính có sàng lọc vùng kỳ vọng và phát hiện sớm xe cắt ngang ở tốc độ cao.
+Thị giác YOLOPv2 (Mask làn đường + Vùng đường chạy + Vật cản trên GPU) – Quán tính – LiDAR.
 """
 import os
 os.environ['MPLCONFIGDIR'] = '/tmp'
 import csv
+import json
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
@@ -19,6 +20,8 @@ from cv_bridge import CvBridge
 import cv2
 import casadi as ca
 import numpy as np
+
+from my_car_simulation.yolopv2_detector import draw_yolopv2_overlay
 
 
 def euler_from_quaternion(q):
@@ -44,6 +47,24 @@ class AutonomousNMPCNode(Node):
             '/camera/image_raw',
             self.camera_callback,
             qos_sensor
+        )
+        self.lane_mask_sub = self.create_subscription(
+            Image,
+            '/perception/lane_mask',
+            self.lane_mask_callback,
+            qos_sensor
+        )
+        self.drivable_mask_sub = self.create_subscription(
+            Image,
+            '/perception/drivable_mask',
+            self.drivable_mask_callback,
+            qos_sensor
+        )
+        self.yolopv2_obs_sub = self.create_subscription(
+            String,
+            '/perception/obstacles',
+            self.yolopv2_obstacles_callback,
+            10
         )
         self.imu_sub = self.create_subscription(
             Imu,
@@ -155,6 +176,19 @@ class AutonomousNMPCNode(Node):
         self.camera_received = False
         self.lateral_error = 0.0
         self.heading_error = 0.0
+
+        # Trạng thái nhận thức YOLOPv2 (Mask làn đường + Vùng đường chạy + Vật cản)
+        self.latest_lane_mask = None
+        self.latest_drivable_mask = None
+        self.yolopv2_detections = []
+        self.yolopv2_status = "WAITING"
+        self.yolopv2_device = "GPU"
+        self.yolopv2_ms = 0.0
+        self.yolopv2_drivable_ratio = 0.0
+        self.vis_obs_dist = 999.0
+        self.vis_obs_x = 20.0
+        self.vis_obs_y = 0.0
+        self.last_yolopv2_time = None
 
         self.latest_trajectory = []
         self.latest_cam_frame = None
@@ -346,33 +380,30 @@ class AutonomousNMPCNode(Node):
         theta_ref = float(np.arctan(dy_dx))
         return float(y_ref), theta_ref
 
-    # ==================== NHẬN DIỆN LÀN ĐƯỜNG & SÀNG LỌC VÙNG KỲ VỌNG ====================
-    def camera_callback(self, msg: Image):
+    # ==================== NHẬN DIỆN LÀN ĐƯỜNG & VẬT CẢN BẰNG YOLOPv2 ====================
+    def lane_mask_callback(self, msg: Image):
         try:
-            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-            self.latest_cam_frame = cv_image
-            h, w, _ = cv_image.shape
+            lane_mask = self.bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
+            self.latest_lane_mask = lane_mask
+            h, w = lane_mask.shape[:2]
             roi_y_start = int(h * 0.35)
             roi_y_end = int(h * 0.90)
-            roi = cv_image[roi_y_start:roi_y_end, :]
+            roi = lane_mask[roi_y_start:roi_y_end, :]
             roi_h = roi.shape[0]
-            hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
             car_center_x = w / 2.0
 
-            yellow_mask = cv2.inRange(hsv, np.array([12, 60, 75]), np.array([42, 255, 255]))
-            y_pts = cv2.findNonZero(yellow_mask)
-            u_yellow = None
+            l_pts = cv2.findNonZero(roi)
             y_cam_raw = None
 
-            if y_pts is not None and len(y_pts) > 25:
-                ys = y_pts[:, :, 1].flatten()
-                xs = y_pts[:, :, 0].flatten()
+            if l_pts is not None and len(l_pts) > 25:
+                ys = l_pts[:, :, 1].flatten()
+                xs = l_pts[:, :, 0].flatten()
                 valid_idx = (ys >= int(roi_h * 0.25)) & (ys <= int(roi_h * 0.88))
                 if np.any(valid_idx):
-                    u_yellow = float(np.median(xs[valid_idx]))
+                    u_lane = float(np.median(xs[valid_idx]))
                 else:
-                    u_yellow = float(np.median(xs))
-                self.last_valid_u_yellow = u_yellow
+                    u_lane = float(np.median(xs))
+                self.last_valid_u_yellow = u_lane
                 self.yellow_seen_counter = 0
                 self.lane_detected = True
 
@@ -404,10 +435,7 @@ class AutonomousNMPCNode(Node):
                                 y_cam_raw = float(np.median(gated))
             else:
                 self.yellow_seen_counter += 1
-                if self.yellow_seen_counter < 12:
-                    u_yellow = self.last_valid_u_yellow
-                    self.lane_detected = True
-                else:
+                if self.yellow_seen_counter >= 12:
                     self.lane_detected = False
 
             if self.world_x >= 46.0 and y_cam_raw is not None:
@@ -418,9 +446,57 @@ class AutonomousNMPCNode(Node):
             self.world_y = self.current_y_road
             self.lateral_error = float(self.current_y_road - self.target_y_road)
             self.heading_error = float(self.imu_yaw)
+            self.last_yolopv2_time = self.get_clock().now()
+        except Exception as e:
+            self.get_logger().warn(f"Lỗi xử lý Lane Mask YOLOPv2: {e}")
+
+    def drivable_mask_callback(self, msg: Image):
+        try:
+            self.latest_drivable_mask = self.bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
+        except Exception as e:
+            self.get_logger().warn(f"Lỗi xử lý Drivable Mask YOLOPv2: {e}")
+
+    def yolopv2_obstacles_callback(self, msg: String):
+        try:
+            payload = json.loads(msg.data)
+            self.yolopv2_status = str(payload.get("status", "UNKNOWN"))
+            self.yolopv2_device = str(payload.get("device", "GPU"))
+            self.yolopv2_ms = float(payload.get("inference_ms", 0.0))
+            self.yolopv2_drivable_ratio = float(payload.get("drivable_ratio", 0.0))
+            detections = payload.get("detections", [])
+            self.yolopv2_detections = detections
+
+            nearest_dist = 999.0
+            nearest_x = 20.0
+            nearest_y = 0.0
+            for det in detections:
+                x_cam = det.get("x_cam")
+                y_cam = det.get("y_cam")
+                dist = det.get("dist")
+                if x_cam is not None and y_cam is not None and dist is not None:
+                    if x_cam > 0.30 and abs(y_cam) < 0.70 and dist < nearest_dist:
+                        nearest_dist = float(dist)
+                        nearest_x = float(x_cam)
+                        nearest_y = float(y_cam)
+
+            self.vis_obs_dist = nearest_dist
+            self.vis_obs_x = nearest_x
+            self.vis_obs_y = nearest_y
+            self.last_yolopv2_time = self.get_clock().now()
+        except Exception as e:
+            self.get_logger().warn(f"Lỗi giải mã dữ liệu YOLOPv2: {e}")
+
+    def camera_callback(self, msg: Image):
+        try:
+            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            self.latest_cam_frame = cv_image
+            self.current_y_road = float(self.y_inertial + self.cam_bias)
+            self.world_y = self.current_y_road
+            self.lateral_error = float(self.current_y_road - self.target_y_road)
+            self.heading_error = float(self.imu_yaw)
             self.camera_received = True
 
-            hud_image = self.render_hud_dashboard(cv_image, u_yellow)
+            hud_image = self.render_hud_dashboard(cv_image, self.last_valid_u_yellow)
             debug_msg = self.bridge.cv2_to_imgmsg(hud_image, encoding="bgr8")
             self.debug_img_pub.publish(debug_msg)
         except Exception as e:
@@ -439,12 +515,18 @@ class AutonomousNMPCNode(Node):
         cv2.rectangle(canvas, (ros_box_x, 8), (canvas_w - 15, 28), (35, 75, 45), -1)
         cv2.putText(canvas, "20 Hz", (ros_box_x + 12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (80, 230, 100), 1, cv2.LINE_AA)
 
-        # 2. Khung Camera Trực Tiếp Gazebo (Trái)
+        # 2. Khung Camera Trực Tiếp Gazebo + Overlay YOLOPv2 (Trái)
         cam_x1, cam_y1 = 12, 44
         cam_w, cam_h = 624, 482
         cam_x2, cam_y2 = cam_x1 + cam_w, cam_y1 + cam_h
         cv2.rectangle(canvas, (cam_x1 - 2, cam_y1 - 2), (cam_x2 + 2, cam_y2 + 2), (0, 140, 255), 2)
-        cam_view = cv2.resize(cam_raw, (cam_w, cam_h))
+        cam_annotated = draw_yolopv2_overlay(
+            cam_raw,
+            self.latest_drivable_mask,
+            self.latest_lane_mask,
+            self.yolopv2_detections,
+        )
+        cam_view = cv2.resize(cam_annotated, (cam_w, cam_h))
 
         # Vẽ dải thảm quỹ đạo màu xanh dương Tesla (mở rộng tầm nhìn tới 5.5m)
         if len(self.latest_trajectory) > 2:
@@ -512,8 +594,13 @@ class AutonomousNMPCNode(Node):
                             cv2.line(cam_view, r_pt, tip_pt, (255, 245, 160), 2, cv2.LINE_AA)
 
         canvas[cam_y1:cam_y2, cam_x1:cam_x2] = cam_view
-        cv2.putText(canvas, "CAMERA TRUC TIEP (Gazebo)", (cam_x1 + 12, cam_y1 + 22),
-                    cv2.FONT_HERSHEY_DUPLEX, 0.52, (0, 215, 255), 1, cv2.LINE_AA)
+        yolop_label = (
+            f"YOLOPv2 ({self.yolopv2_ms:.1f} ms | Vung chay: {self.yolopv2_drivable_ratio * 100:.0f}%)"
+            if self.yolopv2_status == "OK"
+            else f"YOLOPv2 ({self.yolopv2_status})"
+        )
+        cv2.putText(canvas, yolop_label, (cam_x1 + 12, cam_y1 + 22),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.50, (0, 215, 255), 1, cv2.LINE_AA)
 
         if self.front_dist < 6.5 and self.obs_x > 0.0 and (abs(self.obs_y) < 0.50 or self.cut_in_active):
             box_x1 = cam_x1 + 95
@@ -626,7 +713,7 @@ class AutonomousNMPCNode(Node):
         cv2.rectangle(canvas, (badge_rect[0], badge_rect[1]), (badge_rect[0] + badge_rect[2], badge_rect[1] + badge_rect[3]), badge_color, -1)
         cv2.putText(canvas, badge_text, (badge_rect[0] + 6, badge_rect[1] + 25), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 2, cv2.LINE_AA)
 
-        cv2.putText(canvas, "Controller v3.20 | High-Speed VI-NMPC", (canvas_w - 310, canvas_h - 12),
+        cv2.putText(canvas, "Controller v3.20 | YOLOPv2-GPU + VI-NMPC", (canvas_w - 340, canvas_h - 12),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 120, 120), 1, cv2.LINE_AA)
         return canvas
 
@@ -750,6 +837,7 @@ class AutonomousNMPCNode(Node):
 
         wx = float(self.world_x)
         wy = float(self.current_y_road)
+        eff_front_dist = self.front_dist
 
         if self.front_dist < 0.40 and self.left_dist < 0.30 and self.right_dist < 0.20:
             self.fsm_state = "SAFE_STOP"
@@ -802,7 +890,17 @@ class AutonomousNMPCNode(Node):
 
         elif self.fsm_state == "NORMAL":
             self.target_y_road = self.LANE_RIGHT_Y
-            in_my_lane = (0.35 <= self.front_dist <= 6.5 and self.obs_x > 0.0 and abs(self.obs_y) < 0.30)
+            vis_fresh = (
+                self.last_yolopv2_time is not None
+                and ((now - self.last_yolopv2_time).nanoseconds * 1e-9) < 0.5
+            )
+            eff_front_dist = self.front_dist
+            eff_obs_y = self.obs_y
+            if vis_fresh and self.vis_obs_dist < eff_front_dist and abs(self.vis_obs_y) < 0.50:
+                eff_front_dist = self.vis_obs_dist
+                eff_obs_y = self.vis_obs_y
+
+            in_my_lane = (0.35 <= eff_front_dist <= 6.5 and (self.obs_x > 0.0 or vis_fresh) and abs(eff_obs_y) < 0.30)
             cutting_across = (
                 0.35 <= self.front_dist <= 7.0 and self.obs_x > 0.0 and
                 abs(self.obs_y) < 0.54 and self.obs_vy < -0.04
@@ -810,7 +908,7 @@ class AutonomousNMPCNode(Node):
             self.cut_in_active = bool(in_my_lane or cutting_across)
 
             if self.cut_in_active:
-                safety_msg.data = f"CUT_IN_YIELD: Xe cắt ngang cách {self.front_dist:.1f}m (vy={self.obs_vy:+.2f}m/s)"
+                safety_msg.data = f"CUT_IN_YIELD: Xe cắt ngang cách {eff_front_dist:.1f}m (vy={self.obs_vy:+.2f}m/s)"
                 self.safety_pub.publish(safety_msg)
             else:
                 safety_msg.data = f"HIGHWAY_3.2: Bám làn chính | x={wx:.1f}m"
@@ -829,10 +927,10 @@ class AutonomousNMPCNode(Node):
         elif self.fsm_state == "MERGING":
             target_v = 1.35
         elif self.fsm_state == "NORMAL" and self.cut_in_active:
-            if self.front_dist < 1.55:
+            if eff_front_dist < 1.55:
                 target_v = 0.0
             else:
-                target_v = float(np.clip(0.95 * (self.front_dist - 1.80) + 1.25, 0.0, self.v_ref))
+                target_v = float(np.clip(0.95 * (eff_front_dist - 1.80) + 1.25, 0.0, self.v_ref))
         else:
             target_v = self.v_ref
 
